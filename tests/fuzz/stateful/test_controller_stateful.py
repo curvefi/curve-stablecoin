@@ -1,7 +1,14 @@
 import boa
 from hypothesis import assume, event, note
 from hypothesis.stateful import precondition, rule
-from hypothesis.strategies import data, integers, sampled_from
+from hypothesis.strategies import (
+    booleans,
+    data,
+    integers,
+    just,
+    one_of,
+    sampled_from,
+)
 
 from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
 from tests.fuzz.strategies import (
@@ -15,7 +22,16 @@ class CreateLoanStateful(LlamalendStatefulBase):
     @rule(N=ticks, data=data())
     def create_loan_rule(self, N, data):
         note("[CREATE LOAN]")
-        user_label, user = self.new_borrower("user")
+        # Borrowers whose loan was closed (full repay or liquidation); sorted for deterministic replay
+        returning = sorted(self.seen_borrowers - set(self.users))
+        is_returning = bool(returning) and data.draw(
+            booleans(), label="reuse_borrower"
+        )
+        if is_returning:
+            user = data.draw(sampled_from(returning), label="returning_borrower")
+            user_label = f"returning:{user}"
+        else:
+            user_label, user = self.new_borrower("user")
 
         collateral, debt = data.draw(
             loan_amounts_for_create(self.controller, N),
@@ -27,6 +43,11 @@ class CreateLoanStateful(LlamalendStatefulBase):
             f"collat_decs={self.collateral_token.decimals()}, loan_discount={self.controller.loan_discount()}"
         )
         event("stateful:create_loan")
+        event(
+            "stateful:create_loan:returning"
+            if is_returning
+            else "stateful:create_loan:new"
+        )
         self.create_loan(user, collateral, debt, N)
 
 
@@ -39,9 +60,9 @@ class CreateRepayStateful(CreateLoanStateful):
 
         debt = self.controller.debt(user)
         assume(debt > 0)
-        repay_amount = data.draw(
-            integers(min_value=1, max_value=debt), label="repay_amount"
-        )
+        # Full repay is explicit: integers(1, debt) almost never hits debt exactly
+        partial = integers(min_value=1, max_value=debt - 1) if debt > 1 else just(debt)
+        repay_amount = data.draw(one_of(just(debt), partial), label="repay_amount")
 
         self.repay(user, repay_amount)
         event("stateful:repay")
