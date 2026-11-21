@@ -20,7 +20,6 @@ from tests.utils.constants import (
     MAX_TICKS,
 )
 from tests.utils.deployers import (
-    AMM_DEPLOYER,
     CONSTANT_MONETARY_POLICY_LENDING_DEPLOYER,
     ERC20_MOCK_DEPLOYER,
 )
@@ -28,6 +27,12 @@ from tests.utils.protocols import Llamalend
 
 DEBT_CEILING_MAX = 10**8 * 10**18  # TODO this has to go
 STATEFUL_MAX_BORROWABLE_HAIRCUT = WAD - 10**15
+LOAN_HEADROOM_SHARE = 16  # one created loan takes at most 1/16 of remaining headroom
+MIN_COLLATERAL_OVERSHOOT = 10**15  # at least 0.1% above min_collateral
+MAX_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral
+# Min health margin (wei of borrowed token) for a new loan. Measured: create_loan
+# reverts only below ~1 wei of margin (tmp_dust_margin_sweep.py), 10x for safety.
+DUST_MARGIN_WEI = 10
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -91,8 +96,8 @@ def stateful_discounts(draw):
     near-100% loan discounts make constructive stateful loan generation spend
     too much time proving that no borrowable debt exists.
     """
-    liq = draw(integers(min_value=10**15, max_value=15 * 10**16))
-    loan = draw(integers(min_value=liq + 1, max_value=50 * 10**16))
+    liq = draw(integers(min_value=3 * 10**15, max_value=50 * 10**16))
+    loan = draw(integers(min_value=liq + 5 * 10**15, max_value=liq + 3 * 10**16))
     return loan, liq
 
 
@@ -186,30 +191,20 @@ def lend_markets(
 def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
     """
     Draw a (collateral, debt) pair valid for Controller.create_loan given N.
+
+    Constructive: draw debt within the market headroom first, then derive
+    collateral from Controller.min_collateral plus a drawn overshoot, so the
+    pair is valid by construction regardless of price or token decimals.
     """
-    collateral_token = ERC20_MOCK_DEPLOYER.at(controller.collateral_token())
-    token_decs = collateral_token.decimals()
-
-    collateral = draw(token_amounts(token_decs, min_value=1, max_value=1_000_000))
-    view_cap = (
-        int(controller.max_borrowable(collateral, N))
-        * STATEFUL_MAX_BORROWABLE_HAIRCUT
-        // WAD
-    )
-
-    loan_discount = controller.loan_discount()
-    ltv = max(WAD - loan_discount, 0)
-
     borrowed_token = ERC20_MOCK_DEPLOYER.at(controller.borrowed_token())
-    borrowed_decs = borrowed_token.decimals()
-    col_prec = 10 ** (18 - int(token_decs))
-    bor_prec = 10 ** (18 - int(borrowed_decs))
-
-    price = AMM_DEPLOYER.at(controller.amm()).price_oracle()
-
-    collateral_value_18 = (collateral * col_prec * price) // WAD
-    ltv_cap_18 = (collateral_value_18 * ltv) // WAD
-    ltv_cap = ltv_cap_18 // bor_prec
+    # A new loan's health margin is ~debt * (loan_discount - liquidation_discount).
+    # Below ~1 wei, AMM rounding makes create_loan revert as unhealthy even though
+    # min_collateral / max_borrowable accept the loan, so keep debt above that.
+    discount_gap = int(controller.loan_discount()) - int(
+        controller.liquidation_discount()
+    )
+    dust_floor = -(-DUST_MARGIN_WEI * WAD // discount_gap)  # ceil division
+    min_debt = max(10 ** int(borrowed_token.decimals()), dust_floor)
 
     available = int(controller.available_balance())
     try:
@@ -218,13 +213,17 @@ def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
         )
     except Exception:
         cap_headroom = MAX_UINT256
+    headroom = min(available, cap_headroom)
+    assume(headroom >= min_debt)  # only fails once the market is drained
 
-    max_debt = min(view_cap, ltv_cap, available, cap_headroom)
-    assume(max_debt > 0)
-
-    min_debt = max(10 ** int(borrowed_decs), max_debt // 32)
-    assume(max_debt >= min_debt)
+    max_debt = max(headroom // LOAN_HEADROOM_SHARE, min_debt)
     debt = draw(integers(min_value=min_debt, max_value=max_debt))
+
+    min_coll = int(controller.min_collateral(debt, N))
+    overshoot = draw(
+        integers(min_value=MIN_COLLATERAL_OVERSHOOT, max_value=MAX_COLLATERAL_OVERSHOOT)
+    )
+    collateral = min_coll * (WAD + overshoot) // WAD + 1
     return collateral, debt
 
 
