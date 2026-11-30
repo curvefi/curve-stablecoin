@@ -60,10 +60,9 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
         self.fund_liquidation(liquidator, user, frac)
 
         with boa.env.prank(liquidator):
-            self.controller.liquidate(user, 0, frac)
+            self.liquidate_user(user, frac)
 
         assert self.controller.debt(user) < debt_before
-        self.sync_users()
         event("stateful:liquidate:partial")
 
     @rule(data=data(), multiplier_bps=price_multiplier_bps)
@@ -73,10 +72,9 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
         self.fund_liquidation(user, user, WAD)
 
         with boa.env.prank(user):
-            self.controller.liquidate(user, 0)
+            self.liquidate_user(user)
 
         assert not self.controller.loan_exists(user)
-        self.sync_users()
         event("stateful:liquidate:self")
 
     @rule(data=data(), multiplier_bps=price_multiplier_bps, frac=partial_frac)
@@ -89,10 +87,9 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
 
         with boa.env.prank(liquidator):
             self.fake_leverage.approve_all()
-            self.controller.liquidate(user, 0, frac, self.fake_leverage.address, b"")
+            self.liquidate_user(user, frac, self.fake_leverage.address, b"")
 
         assert self.controller.debt(user) < debt_before
-        self.sync_users()
         event("stateful:liquidate:callback")
 
 

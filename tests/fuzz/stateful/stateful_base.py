@@ -82,13 +82,29 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.seen_borrowers.add(user)
 
     def repay(self, user: str, repay_amount: int):
+        # Borrowed tokens already in the AMM (soft liquidation) count toward the repayment
+        debt = int(self.controller.debt(user))
+        amm_borrowed = int(self.amm.get_sum_xy(user)[0])
+        closes = min(repay_amount, debt) + amm_borrowed >= debt
+
         boa.deal(self.borrowed_token, user, repay_amount)
         with boa.env.prank(user):
             self.borrowed_token.approve(self.controller.address, MAX_UINT256)
             self.controller.repay(repay_amount)
 
-        if not self.controller.loan_exists(user) and user in self.users:
+        if closes:
             self.users.remove(user)
+
+    def liquidate_user(self, user: str, frac: int = WAD, *callback):
+        # The controller rounds the liquidated debt up, so a partial liquidation can still close a dust loan
+        debt = int(self.controller.debt(user))
+        closes = debt - (debt * frac + WAD - 1) // WAD == 0
+
+        self.controller.liquidate(user, 0, frac, *callback)
+
+        if closes:
+            self.users.remove(user)
+        return closes
 
     def borrow_more(self, user: str, d_collateral: int, d_debt: int):
         boa.deal(self.collateral_token, user, d_collateral)
@@ -150,10 +166,9 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             required = self.controller.tokens_to_liquidate(pos.user, WAD)
             if required > 0:
                 boa.deal(self.borrowed_token, boa.env.eoa, required)
-            self.controller.liquidate(pos.user, 0, WAD)
+            self.liquidate_user(pos.user)
 
         assert len(self.controller.users_to_liquidate(0, len(self.users))) == 0
-        self.sync_users()
 
     # ---------------- vault actions ----------------
 
@@ -215,10 +230,6 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             self.vault_users.remove(user)
 
     # ---------------- local model helpers ----------------
-
-    def sync_users(self):
-        n = self.controller.n_loans()
-        self.users = [self.controller.loans(i) for i in range(n)]
 
     def open_users(self):
         n = self.controller.n_loans()
