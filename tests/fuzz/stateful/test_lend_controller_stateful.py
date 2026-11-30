@@ -11,10 +11,10 @@ class LendDepositStateful(ControllerStateful):
     @rule(data=data())
     def deposit(self, data):
         note("[DEPOSIT]")
-        user_label, user = self.new_vault_user("vault_user")
+        lender_label, lender = self.new_lender("lender")
 
         vault = self.vault
-        max_deposit = int(vault.maxDeposit(user))
+        max_deposit = int(vault.maxDeposit(lender))
         assume(max_deposit > 0)
 
         min_required = self.min_vault_deposit()
@@ -24,36 +24,36 @@ class LendDepositStateful(ControllerStateful):
 
         amount = data.draw(
             integers(min_value=min_required, max_value=upper_bound),
-            label=f"deposit_amount({user_label})",
+            label=f"deposit_amount({lender_label})",
         )
 
         note(
-            f"depositing: user={user_label}, amount={amount}, max_deposit={max_deposit}"
+            f"depositing: lender={lender_label}, amount={amount}, max_deposit={max_deposit}"
         )
 
-        self.deposit_to_vault(user, amount)
+        self.deposit_to_vault(lender, amount)
         event("stateful:deposit")
 
 
 class LendControllerStateful(LendDepositStateful):
-    @precondition(lambda self: self.users_allowed_to_withdraw())
+    @precondition(lambda self: self.lenders_allowed_to_withdraw())
     @rule(data=data())
     def withdraw(self, data):
         note("[WITHDRAW]")
         vault = self.vault
-        user = data.draw(
-            sampled_from(self.users_allowed_to_withdraw()), label="withdraw_user"
+        lender = data.draw(
+            sampled_from(self.lenders_allowed_to_withdraw()), label="withdraw_lender"
         )
 
-        user_shares = vault.balanceOf(user)
+        lender_shares = vault.balanceOf(lender)
 
         amount = data.draw(
-            self.withdraw_amounts(user),
-            label=f"withdraw_amount({user})",
+            self.withdraw_amounts(lender),
+            label=f"withdraw_amount({lender})",
         )
 
-        note(f"withdrawing: user={user}, amount={amount}, shares={user_shares}")
-        self.withdraw_from_vault(user, amount)
+        note(f"withdrawing: lender={lender}, amount={amount}, shares={lender_shares}")
+        self.withdraw_from_vault(lender, amount)
         event("stateful:withdraw")
 
 

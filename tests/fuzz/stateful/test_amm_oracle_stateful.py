@@ -21,8 +21,8 @@ class AmmAccountingStateful(AmmVolumeTargetStateful):
     def observed_bands(self):
         active = int(self.amm.active_band())
         bands = set(range(active - 16, active + 96))
-        for user in self.users:
-            n1, n2 = self.amm.read_user_tick_numbers(user)
+        for borrower in self.borrowers:
+            n1, n2 = self.amm.read_user_tick_numbers(borrower)
             bands.update(range(int(n1), int(n2) + 1))
         return bands
 
@@ -51,11 +51,11 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
     oracle_step_bps = integers(min_value=-100, max_value=100)
 
     def ensure_loan(self, data):
-        if self.users:
-            return self.users[0]
+        if self.borrowers:
+            return self.borrowers[0]
 
         N = data.draw(integers(min_value=5, max_value=20), label="adiabatic_N")
-        user = boa.env.generate_address("adiabatic_user")
+        borrower = boa.env.generate_address("adiabatic_borrower")
         collateral = data.draw(
             token_amounts(
                 int(self.collateral_token.decimals()),
@@ -78,11 +78,11 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
         debt = max(max_debt * debt_bps // 10_000, borrowed_unit)
         assume(debt <= max_debt)
 
-        self.create_loan(user, collateral, debt, N)
-        assume(self.controller.health(user) > 0)
+        self.create_loan(borrower, collateral, debt, N)
+        assume(self.controller.health(borrower) > 0)
         event("stateful:create_loan:new")
         event("stateful:adiabatic:seeded_loan")
-        return user
+        return borrower
 
     def trade_to_price(self, price: int):
         amount, is_pump = self.amm.get_amount_for_price(price)
@@ -108,7 +108,7 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
     @rule(step_bps=oracle_step_bps, data=data())
     def adiabatic_oracle_shift(self, step_bps, data):
         note("[ADIABATIC ORACLE SHIFT]")
-        user = self.ensure_loan(data)
+        borrower = self.ensure_loan(data)
 
         old_price = int(self.price_oracle.price())
         self.trade_to_price(old_price)
@@ -123,8 +123,8 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
         self.record_active_band_move(band_before, band_after)
         self.trade_to_price(new_price)
 
-        assume(self.controller.loan_exists(user))
-        assert self.controller.health(user) > 0
+        assume(self.controller.loan_exists(borrower))
+        assert self.controller.health(borrower) > 0
         event("stateful:adiabatic_oracle_shift")
         if step_bps > 0:
             event("stateful:adiabatic_oracle_shift:up")

@@ -12,11 +12,11 @@ from tests.utils import max_approve
 
 class TargetedMetricsMixin:
     def ensure_loan_near_active_band(self, data, label: str):
-        if self.users:
+        if self.borrowers:
             return
 
         N = data.draw(integers(min_value=5, max_value=20), label=f"{label}_N")
-        _user_label, user = self.new_borrower(label)
+        _borrower_label, borrower = self.new_borrower(label)
         collateral_unit = 10 ** int(self.collateral_token.decimals())
         collateral = data.draw(
             integers(
@@ -37,7 +37,7 @@ class TargetedMetricsMixin:
             if debt <= 0:
                 continue
             try:
-                self.create_loan(user, collateral, debt, N)
+                self.create_loan(borrower, collateral, debt, N)
             except boa.BoaError:
                 continue
 
@@ -55,16 +55,16 @@ class TargetedMetricsMixin:
         super().teardown()
 
 
-class VaultDepositorTargetMixin:
-    target_vault_depositor_goal = 100
+class LenderTargetMixin:
+    target_lender_goal = 100
 
     def initialize_vault(self, market):
         super().initialize_vault(market)
-        self.target_vault_deposit_steps = 0
-        self.target_vault_depositors_created = 0
+        self.target_lender_steps = 0
+        self.target_lenders_created = 0
 
-    def draw_vault_deposit_amount(self, data, user_label: str, user: str):
-        max_deposit = int(self.vault.maxDeposit(user))
+    def draw_vault_deposit_amount(self, data, lender_label: str, lender: str):
+        max_deposit = int(self.vault.maxDeposit(lender))
         assume(max_deposit > 0)
 
         min_required = self.min_vault_deposit()
@@ -74,26 +74,22 @@ class VaultDepositorTargetMixin:
 
         return data.draw(
             integers(min_value=min_required, max_value=upper_bound),
-            label=f"target_deposit_amount({user_label})",
+            label=f"target_deposit_amount({lender_label})",
         )
 
     def teardown(self):
-        depositors = len(self.seen_vault_users)
-        target(
-            min(depositors, self.target_vault_depositor_goal), label="vault_depositors"
-        )
+        lenders = len(self.seen_lenders)
+        target(min(lenders, self.target_lender_goal), label="lenders")
 
         density_bps = (
-            self.target_vault_depositors_created
-            * 10_000
-            // self.target_vault_deposit_steps
-            if self.target_vault_deposit_steps
+            self.target_lenders_created * 10_000 // self.target_lender_steps
+            if self.target_lender_steps
             else 0
         )
-        target(density_bps, label="vault_depositors_per_deposit_step_bps")
+        target(density_bps, label="lenders_per_deposit_step_bps")
 
-        goal_score = -abs(depositors - self.target_vault_depositor_goal)
-        target(goal_score, label="vault_depositor_goal_score")
+        goal_score = -abs(lenders - self.target_lender_goal)
+        target(goal_score, label="lender_goal_score")
         super().teardown()
 
 
@@ -227,34 +223,32 @@ class MarketStressTargetStateful(AmmVolumeTargetStateful, PriceJumpTargetStatefu
     pass
 
 
-class VaultDepositorTargetStateful(VaultDepositorTargetMixin, LendControllerStateful):
+class LenderTargetStateful(LenderTargetMixin, LendControllerStateful):
     @rule(data=data())
     def deposit_many(self, data):
         note("[DEPOSIT MANY]")
-        self.target_vault_deposit_steps += 1
+        self.target_lender_steps += 1
 
-        remaining = max(
-            self.target_vault_depositor_goal - len(self.seen_vault_users), 1
-        )
+        remaining = max(self.target_lender_goal - len(self.seen_lenders), 1)
         batch_size = data.draw(
             integers(min_value=1, max_value=min(8, remaining)),
             label="target_deposit_batch_size",
         )
 
         for _ in range(batch_size):
-            user_label, user = self.new_vault_user("target_vault_user")
-            amount = self.draw_vault_deposit_amount(data, user_label, user)
-            self.deposit_to_vault(user, amount)
-            self.target_vault_depositors_created += 1
+            lender_label, lender = self.new_lender("target_lender")
+            amount = self.draw_vault_deposit_amount(data, lender_label, lender)
+            self.deposit_to_vault(lender, amount)
+            self.target_lenders_created += 1
             event("stateful:deposit")
             event("stateful:deposit:targeted")
 
-        depositors = len(self.seen_vault_users)
+        lenders = len(self.seen_lenders)
         event("stateful:deposit_many")
-        if depositors >= self.target_vault_depositor_goal:
-            event("stateful:depositors:goal_reached")
-        elif depositors >= self.target_vault_depositor_goal // 2:
-            event("stateful:depositors:half_goal")
+        if lenders >= self.target_lender_goal:
+            event("stateful:lenders:goal_reached")
+        elif lenders >= self.target_lender_goal // 2:
+            event("stateful:lenders:half_goal")
 
 
 class BorrowerTargetStateful(BorrowerTargetMixin, ControllerStateful):
@@ -271,12 +265,12 @@ class BorrowerTargetStateful(BorrowerTargetMixin, ControllerStateful):
 
         for _ in range(batch_size):
             N = data.draw(ticks, label="target_borrower_N")
-            user_label, user = self.new_borrower("target_borrower")
+            borrower_label, borrower = self.new_borrower("target_borrower")
             collateral, debt = data.draw(
                 loan_amounts_for_create(self.controller, N),
-                label=f"target_borrower_loan_amounts({user_label})",
+                label=f"target_borrower_loan_amounts({borrower_label})",
             )
-            self.create_loan(user, collateral, debt, N)
+            self.create_loan(borrower, collateral, debt, N)
             self.target_borrowers_created += 1
             event("stateful:create_loan:new")
             event("stateful:create_loan:targeted")
@@ -292,5 +286,5 @@ class BorrowerTargetStateful(BorrowerTargetMixin, ControllerStateful):
 TestAmmVolumeTarget = AmmVolumeTargetStateful.TestCase
 TestPriceJumpTarget = PriceJumpTargetStateful.TestCase
 TestMarketStressTarget = MarketStressTargetStateful.TestCase
-TestVaultDepositorTarget = VaultDepositorTargetStateful.TestCase
+TestLenderTarget = LenderTargetStateful.TestCase
 TestBorrowerTarget = BorrowerTargetStateful.TestCase

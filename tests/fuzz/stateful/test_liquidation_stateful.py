@@ -27,7 +27,7 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
             self.price_oracle.price(),
         )
 
-    def make_liquidatable_user(self, data, multiplier_bps: int):
+    def make_liquidatable_borrower(self, data, multiplier_bps: int):
         self.ensure_loan_near_active_band(data, "liquidation")
 
         price_before = int(self.price_oracle.price())
@@ -36,15 +36,15 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
             self.price_oracle.set_price(price_after)
         self.record_oracle_jump(price_before, price_after)
 
-        positions = self.controller.users_to_liquidate(0, len(self.users))
+        positions = self.controller.users_to_liquidate(0, len(self.borrowers))
         assume(len(positions) > 0)
-        user = positions[0].user
-        assume(self.controller.loan_exists(user))
+        borrower = positions[0].user
+        assume(self.controller.loan_exists(borrower))
         event("stateful:liquidation:made_liquidatable")
-        return user
+        return borrower
 
-    def fund_liquidation(self, holder: str, user: str, frac: int):
-        required = int(self.controller.tokens_to_liquidate(user, frac))
+    def fund_liquidation(self, holder: str, borrower: str, frac: int):
+        required = int(self.controller.tokens_to_liquidate(borrower, frac))
         assume(required > 0)
         boa.deal(self.borrowed_token, holder, required + 1)
         with boa.env.prank(holder):
@@ -54,42 +54,42 @@ class LiquidationModesStateful(TargetedMetricsMixin, LlamalendStatefulBase):
     @rule(data=data(), multiplier_bps=price_multiplier_bps, frac=partial_frac)
     def partial_liquidation(self, data, multiplier_bps, frac):
         note("[PARTIAL LIQUIDATION]")
-        user = self.make_liquidatable_user(data, multiplier_bps)
+        borrower = self.make_liquidatable_borrower(data, multiplier_bps)
         liquidator = boa.env.generate_address("partial_liquidator")
-        debt_before = int(self.controller.debt(user))
-        self.fund_liquidation(liquidator, user, frac)
+        debt_before = int(self.controller.debt(borrower))
+        self.fund_liquidation(liquidator, borrower, frac)
 
         with boa.env.prank(liquidator):
-            self.liquidate_user(user, frac)
+            self.liquidate_borrower(borrower, frac)
 
-        assert self.controller.debt(user) < debt_before
+        assert self.controller.debt(borrower) < debt_before
         event("stateful:liquidate:partial")
 
     @rule(data=data(), multiplier_bps=price_multiplier_bps)
     def self_liquidation(self, data, multiplier_bps):
         note("[SELF LIQUIDATION]")
-        user = self.make_liquidatable_user(data, multiplier_bps)
-        self.fund_liquidation(user, user, WAD)
+        borrower = self.make_liquidatable_borrower(data, multiplier_bps)
+        self.fund_liquidation(borrower, borrower, WAD)
 
-        with boa.env.prank(user):
-            self.liquidate_user(user)
+        with boa.env.prank(borrower):
+            self.liquidate_borrower(borrower)
 
-        assert not self.controller.loan_exists(user)
+        assert not self.controller.loan_exists(borrower)
         event("stateful:liquidate:self")
 
     @rule(data=data(), multiplier_bps=price_multiplier_bps, frac=partial_frac)
     def callback_liquidation(self, data, multiplier_bps, frac):
         note("[CALLBACK LIQUIDATION]")
-        user = self.make_liquidatable_user(data, multiplier_bps)
+        borrower = self.make_liquidatable_borrower(data, multiplier_bps)
         liquidator = boa.env.generate_address("callback_liquidator")
-        debt_before = int(self.controller.debt(user))
-        self.fund_liquidation(self.fake_leverage.address, user, frac)
+        debt_before = int(self.controller.debt(borrower))
+        self.fund_liquidation(self.fake_leverage.address, borrower, frac)
 
         with boa.env.prank(liquidator):
             self.fake_leverage.approve_all()
-            self.liquidate_user(user, frac, self.fake_leverage.address, b"")
+            self.liquidate_borrower(borrower, frac, self.fake_leverage.address, b"")
 
-        assert self.controller.debt(user) < debt_before
+        assert self.controller.debt(borrower) < debt_before
         event("stateful:liquidate:callback")
 
 

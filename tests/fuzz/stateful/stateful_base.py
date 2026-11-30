@@ -36,7 +36,7 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.admin = market["admin"]
         self.configurator = market.get("configurator")
         self.monetary_policy = market.get("monetary_policy")
-        self.users = []
+        self.borrowers = []
         self.seen_borrowers = set()
         self.next_borrower_id = 0
         self.target_amm_volume = 0
@@ -50,76 +50,76 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
     def initialize_vault(self, market):
         self.vault = market["vault"]
-        self.vault_users = []
-        self.seen_vault_users = set()
-        self.next_vault_user_id = 0
+        self.lenders = []
+        self.seen_lenders = set()
+        self.next_lender_id = 0
         assert self.vault.borrowed_token() == self.controller.borrowed_token()
 
     # ---------------- controller actions ----------------
 
-    def new_borrower(self, prefix: str = "user"):
+    def new_borrower(self, prefix: str = "borrower"):
         label = f"{prefix}_{self.next_borrower_id}"
         self.next_borrower_id += 1
         return label, boa.env.generate_address(label)
 
     def returning_borrowers(self):
         # Borrowers whose loan was closed (full repay or liquidation); sorted for deterministic replay
-        return sorted(self.seen_borrowers - set(self.users))
+        return sorted(self.seen_borrowers - set(self.borrowers))
 
-    def new_vault_user(self, prefix: str = "vault_user"):
-        label = f"{prefix}_{self.next_vault_user_id}"
-        self.next_vault_user_id += 1
+    def new_lender(self, prefix: str = "lender"):
+        label = f"{prefix}_{self.next_lender_id}"
+        self.next_lender_id += 1
         return label, boa.env.generate_address(label)
 
-    def create_loan(self, user: str, collateral: int, debt: int, N: int):
-        boa.deal(self.collateral_token, user, collateral)
-        with boa.env.prank(user):
+    def create_loan(self, borrower: str, collateral: int, debt: int, N: int):
+        boa.deal(self.collateral_token, borrower, collateral)
+        with boa.env.prank(borrower):
             self.collateral_token.approve(self.controller.address, MAX_UINT256)
             self.controller.create_loan(collateral, debt, N)
 
-        if user not in self.users:
-            self.users.append(user)
-        self.seen_borrowers.add(user)
+        if borrower not in self.borrowers:
+            self.borrowers.append(borrower)
+        self.seen_borrowers.add(borrower)
 
-    def repay(self, user: str, repay_amount: int):
+    def repay(self, borrower: str, repay_amount: int):
         # Borrowed tokens already in the AMM (soft liquidation) count toward the repayment
-        debt = int(self.controller.debt(user))
-        amm_borrowed = int(self.amm.get_sum_xy(user)[0])
+        debt = int(self.controller.debt(borrower))
+        amm_borrowed = int(self.amm.get_sum_xy(borrower)[0])
         closes = min(repay_amount, debt) + amm_borrowed >= debt
 
-        boa.deal(self.borrowed_token, user, repay_amount)
-        with boa.env.prank(user):
+        boa.deal(self.borrowed_token, borrower, repay_amount)
+        with boa.env.prank(borrower):
             self.borrowed_token.approve(self.controller.address, MAX_UINT256)
             self.controller.repay(repay_amount)
 
         if closes:
-            self.users.remove(user)
+            self.borrowers.remove(borrower)
 
-    def liquidate_user(self, user: str, frac: int = WAD, *callback):
+    def liquidate_borrower(self, borrower: str, frac: int = WAD, *callback):
         # The controller rounds the liquidated debt up, so a partial liquidation can still close a dust loan
-        debt = int(self.controller.debt(user))
+        debt = int(self.controller.debt(borrower))
         closes = debt - (debt * frac + WAD - 1) // WAD == 0
 
-        self.controller.liquidate(user, 0, frac, *callback)
+        self.controller.liquidate(borrower, 0, frac, *callback)
 
         if closes:
-            self.users.remove(user)
+            self.borrowers.remove(borrower)
         return closes
 
-    def borrow_more(self, user: str, d_collateral: int, d_debt: int):
-        boa.deal(self.collateral_token, user, d_collateral)
-        with boa.env.prank(user):
+    def borrow_more(self, borrower: str, d_collateral: int, d_debt: int):
+        boa.deal(self.collateral_token, borrower, d_collateral)
+        with boa.env.prank(borrower):
             self.collateral_token.approve(self.controller.address, MAX_UINT256)
             self.controller.borrow_more(d_collateral, d_debt)
 
-    def add_collateral(self, user: str, d_collateral: int):
-        boa.deal(self.collateral_token, user, d_collateral)
-        with boa.env.prank(user):
+    def add_collateral(self, borrower: str, d_collateral: int):
+        boa.deal(self.collateral_token, borrower, d_collateral)
+        with boa.env.prank(borrower):
             self.collateral_token.approve(self.controller.address, MAX_UINT256)
-            self.controller.add_collateral(d_collateral, user)
+            self.controller.add_collateral(d_collateral, borrower)
 
-    def remove_collateral(self, user: str, d_collateral: int):
-        with boa.env.prank(user):
+    def remove_collateral(self, borrower: str, d_collateral: int):
+        with boa.env.prank(borrower):
             self.controller.remove_collateral(d_collateral)
 
     def set_borrow_cap(self, borrow_cap: int):
@@ -151,8 +151,8 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         price = int(self.amm.price_oracle())
         self.target_amm_volume += amount * 10 ** (18 - collateral_decs) * price // WAD
 
-    def liquidate_unhealthy_users(self):
-        positions = self.controller.users_to_liquidate(0, len(self.users))
+    def liquidate_unhealthy_borrowers(self):
+        positions = self.controller.users_to_liquidate(0, len(self.borrowers))
         if len(positions) == 0:
             event("stateful:liquidate:none")
             return
@@ -161,22 +161,22 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         event("stateful:liquidate")
         for pos in positions:
             note(
-                f"liquidating user {pos.user} with health {self.controller.health(pos.user, True)}"
+                f"liquidating borrower {pos.user} with health {self.controller.health(pos.user, True)}"
             )
             required = self.controller.tokens_to_liquidate(pos.user, WAD)
             if required > 0:
                 boa.deal(self.borrowed_token, boa.env.eoa, required)
-            self.liquidate_user(pos.user)
+            self.liquidate_borrower(pos.user)
 
-        assert len(self.controller.users_to_liquidate(0, len(self.users))) == 0
+        assert len(self.controller.users_to_liquidate(0, len(self.borrowers))) == 0
 
     # ---------------- vault actions ----------------
 
-    def users_allowed_to_withdraw(self):
-        return [user for user in self.vault_users if self.vault.maxWithdraw(user) > 0]
+    def lenders_allowed_to_withdraw(self):
+        return [lender for lender in self.lenders if self.vault.maxWithdraw(lender) > 0]
 
-    def withdraw_amounts(self, user: str):
-        max_withdraw = int(self.vault.maxWithdraw(user))
+    def withdraw_amounts(self, lender: str):
+        max_withdraw = int(self.vault.maxWithdraw(lender))
         total_assets = int(self.vault.totalAssets())
         assume(max_withdraw > 0)
 
@@ -198,40 +198,40 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             return 1
         return MIN_ASSETS - current_assets
 
-    def deposit_to_vault(self, user: str, amount: int):
-        boa.deal(self.borrowed_token, user, amount)
-        with boa.env.prank(user):
+    def deposit_to_vault(self, lender: str, amount: int):
+        boa.deal(self.borrowed_token, lender, amount)
+        with boa.env.prank(lender):
             max_approve(self.borrowed_token, self.vault.address)
-            self.vault.deposit(amount, user)
+            self.vault.deposit(amount, lender)
 
-        if self.vault.balanceOf(user) > 0 and user not in self.vault_users:
-            self.vault_users.append(user)
-        self.seen_vault_users.add(user)
+        if self.vault.balanceOf(lender) > 0 and lender not in self.lenders:
+            self.lenders.append(lender)
+        self.seen_lenders.add(lender)
 
-    def mint_vault_shares(self, user: str, shares: int):
+    def mint_vault_shares(self, lender: str, shares: int):
         assets = self.vault.previewMint(shares)
-        boa.deal(self.borrowed_token, user, assets)
-        with boa.env.prank(user):
+        boa.deal(self.borrowed_token, lender, assets)
+        with boa.env.prank(lender):
             max_approve(self.borrowed_token, self.vault.address)
-            self.vault.mint(shares, user)
+            self.vault.mint(shares, lender)
 
-        if self.vault.balanceOf(user) > 0 and user not in self.vault_users:
-            self.vault_users.append(user)
-        self.seen_vault_users.add(user)
+        if self.vault.balanceOf(lender) > 0 and lender not in self.lenders:
+            self.lenders.append(lender)
+        self.seen_lenders.add(lender)
 
-    def withdraw_from_vault(self, user: str, amount: int):
-        self.vault.withdraw(amount, user, sender=user)
-        if self.vault.balanceOf(user) == 0 and user in self.vault_users:
-            self.vault_users.remove(user)
+    def withdraw_from_vault(self, lender: str, amount: int):
+        self.vault.withdraw(amount, lender, sender=lender)
+        if self.vault.balanceOf(lender) == 0 and lender in self.lenders:
+            self.lenders.remove(lender)
 
-    def redeem_vault_shares(self, user: str, shares: int):
-        self.vault.redeem(shares, user, sender=user)
-        if self.vault.balanceOf(user) == 0 and user in self.vault_users:
-            self.vault_users.remove(user)
+    def redeem_vault_shares(self, lender: str, shares: int):
+        self.vault.redeem(shares, lender, sender=lender)
+        if self.vault.balanceOf(lender) == 0 and lender in self.lenders:
+            self.lenders.remove(lender)
 
     # ---------------- local model helpers ----------------
 
-    def open_users(self):
+    def open_borrowers(self):
         n = self.controller.n_loans()
         return [self.controller.loans(i) for i in range(n)]
 
@@ -240,7 +240,7 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
     @rule()
     def time_forward(self):
         event("stateful:time_forward")
-        before = {u: self.controller.debt(u) for u in self.users}
+        before = {u: self.controller.debt(u) for u in self.borrowers}
 
         boa.env.time_travel(3600)
         self.controller.save_rate()
@@ -249,26 +249,26 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             assert self.controller.debt(u) >= d0
 
     @invariant()
-    def open_users_invariant(self):
-        onchain_users = self.open_users()
-        assert set(onchain_users) == set(self.users)
-        assert len(onchain_users) == len(self.users)
-        assert len(self.users) == len(set(self.users))
-        for user in self.users:
-            assert self.controller.loan_exists(user)
+    def open_borrowers_invariant(self):
+        onchain_borrowers = self.open_borrowers()
+        assert set(onchain_borrowers) == set(self.borrowers)
+        assert len(onchain_borrowers) == len(self.borrowers)
+        assert len(self.borrowers) == len(set(self.borrowers))
+        for borrower in self.borrowers:
+            assert self.controller.loan_exists(borrower)
 
     @invariant()
-    def vault_users_invariant(self):
-        assert len(self.vault_users) == len(set(self.vault_users))
-        for user in self.vault_users:
-            assert self.vault.balanceOf(user) > 0
-        for user in self.seen_vault_users:
-            assert (self.vault.balanceOf(user) > 0) == (user in self.vault_users)
+    def lenders_invariant(self):
+        assert len(self.lenders) == len(set(self.lenders))
+        for lender in self.lenders:
+            assert self.vault.balanceOf(lender) > 0
+        for lender in self.seen_lenders:
+            assert (self.vault.balanceOf(lender) > 0) == (lender in self.lenders)
 
-    @precondition(lambda self: len(self.users) > 0)
+    @precondition(lambda self: len(self.borrowers) > 0)
     @rule()
     def liquidate(self):
-        self.liquidate_unhealthy_users()
+        self.liquidate_unhealthy_borrowers()
 
 
 TestBase = LlamalendStatefulBase.TestCase

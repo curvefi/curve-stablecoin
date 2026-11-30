@@ -158,10 +158,10 @@ for distribution experiments:
   targets `oracle_jump_bps`.
 - `MarketStressTargetStateful` combines AMM volume and oracle jumps to check
   whether the objectives interact as expected.
-- `VaultDepositorTargetStateful` batches vault deposits toward about one hundred
-  unique depositors, while also measuring depositor density per deposit step.
+- `LenderTargetStateful` batches vault deposits toward about one hundred
+  unique lenders, while also measuring lender density per deposit step.
   The target is batch-based so it scales with the configured stateful step count
-  instead of requiring one step per depositor.
+  instead of requiring one step per lender.
 - `BorrowerTargetStateful` batches loan creation toward about one hundred unique
   borrowers, while also measuring borrower density per create step. It uses the
   shared loan strategies, so high rejection here is a signal that borrower
@@ -277,25 +277,25 @@ class ControllerStateful(RuleBasedStateMachine):
     @initialize(market=mint_markets())
     def initialize_market(self, market):
         self.controller = market["controller"]
-        self.users = []
+        self.borrowers = []
 
-    def create_loan(self, user, collateral, debt, n):
+    def create_loan(self, borrower, collateral, debt, n):
         # Contract call and model update stay together.
         ...
-        self.users.append(user)
+        self.borrowers.append(borrower)
 
     @rule(n=ticks, data=data())
     def create_loan_rule(self, n, data):
-        user = boa.env.generate_address(f"user_{len(self.users)}")
+        borrower = boa.env.generate_address(f"borrower_{len(self.borrowers)}")
         collateral, debt = data.draw(
             loan_amounts_for_create(self.controller, n),
             label="loan_amounts_for_create",
         )
-        self.create_loan(user, collateral, debt, n)
+        self.create_loan(borrower, collateral, debt, n)
 
     @invariant()
-    def users_match_controller(self):
-        assert set(self.users) == {
+    def borrowers_match_controller(self):
+        assert set(self.borrowers) == {
             self.controller.loans(i) for i in range(self.controller.n_loans())
         }
 
@@ -359,7 +359,7 @@ Good invariants usually fall into one of these categories:
 - Aggregate accounting equals the sum of user-level accounting.
 - Monotonic quantities only move in the expected direction.
 - A recovery action remains possible from every generated state.
-- Liquidation or cleanup rules leave no stale users in local tracking.
+- Liquidation or cleanup rules leave no stale borrowers in local tracking.
 
 When an invariant needs to simulate destructive behavior, wrap it in
 `boa.env.anchor()` so the state machine can continue from the original state.
