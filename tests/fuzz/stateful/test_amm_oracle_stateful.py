@@ -80,7 +80,7 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
 
         self.create_loan(user, collateral, debt, N)
         assume(self.controller.health(user) > 0)
-        event("stateful:create_loan")
+        event("stateful:create_loan:new")
         event("stateful:adiabatic:seeded_loan")
         return user
 

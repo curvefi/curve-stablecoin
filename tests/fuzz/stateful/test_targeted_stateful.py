@@ -41,7 +41,7 @@ class TargetedMetricsMixin:
             except boa.BoaError:
                 continue
 
-            event("stateful:create_loan")
+            event("stateful:create_loan:new")
             event(f"stateful:{label}:seeded_loan")
             event(f"stateful:{label}:seeded_loan:{candidate_bps}_bps")
             return
@@ -278,7 +278,7 @@ class BorrowerTargetStateful(BorrowerTargetMixin, ControllerStateful):
             )
             self.create_loan(user, collateral, debt, N)
             self.target_borrowers_created += 1
-            event("stateful:create_loan")
+            event("stateful:create_loan:new")
             event("stateful:create_loan:targeted")
 
         borrowers = len(self.seen_borrowers)

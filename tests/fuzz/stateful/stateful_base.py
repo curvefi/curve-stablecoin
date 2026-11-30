@@ -62,6 +62,10 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.next_borrower_id += 1
         return label, boa.env.generate_address(label)
 
+    def returning_borrowers(self):
+        # Borrowers whose loan was closed (full repay or liquidation); sorted for deterministic replay
+        return sorted(self.seen_borrowers - set(self.users))
+
     def new_vault_user(self, prefix: str = "vault_user"):
         label = f"{prefix}_{self.next_vault_user_id}"
         self.next_vault_user_id += 1

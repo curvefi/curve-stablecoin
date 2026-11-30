@@ -25,6 +25,7 @@ base and layers rules incrementally:
 
 - `CreateLoanStateful`: open loans only.
 - `CreateRepayStateful`: open loans plus repayments.
+- `CreateLoanAgainStateful`: adds new loans for borrowers whose loan was closed.
 - `BorrowMoreStateful`: adds more borrowing and collateral.
 - `ControllerStateful`: adds collateral removal.
 
@@ -119,7 +120,7 @@ reverts.
 The Llamalend stateful tests use stable `stateful:*` event names for paths that
 should be easy to audit:
 
-- `stateful:create_loan`
+- `stateful:create_loan:new`, `stateful:create_loan:returning`
 - `stateful:repay`, `stateful:repay:full`, `stateful:repay:partial`
 - `stateful:borrow_more`
 - `stateful:remove_collateral`, `stateful:remove_collateral:none`

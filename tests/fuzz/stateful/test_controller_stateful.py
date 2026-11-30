@@ -2,7 +2,6 @@ import boa
 from hypothesis import assume, event, note
 from hypothesis.stateful import precondition, rule
 from hypothesis.strategies import (
-    booleans,
     data,
     integers,
     just,
@@ -22,16 +21,7 @@ class CreateLoanStateful(LlamalendStatefulBase):
     @rule(N=ticks, data=data())
     def create_loan_rule(self, N, data):
         note("[CREATE LOAN]")
-        # Borrowers whose loan was closed (full repay or liquidation); sorted for deterministic replay
-        returning = sorted(self.seen_borrowers - set(self.users))
-        is_returning = bool(returning) and data.draw(
-            booleans(), label="reuse_borrower"
-        )
-        if is_returning:
-            user = data.draw(sampled_from(returning), label="returning_borrower")
-            user_label = f"returning:{user}"
-        else:
-            user_label, user = self.new_borrower("user")
+        user_label, user = self.new_borrower("user")
 
         collateral, debt = data.draw(
             loan_amounts_for_create(self.controller, N),
@@ -42,12 +32,7 @@ class CreateLoanStateful(LlamalendStatefulBase):
             f"creating loan: N={N}, user={user_label}, collateral={collateral}, debt={debt}, "
             f"collat_decs={self.collateral_token.decimals()}, loan_discount={self.controller.loan_discount()}"
         )
-        event("stateful:create_loan")
-        event(
-            "stateful:create_loan:returning"
-            if is_returning
-            else "stateful:create_loan:new"
-        )
+        event("stateful:create_loan:new")
         self.create_loan(user, collateral, debt, N)
 
 
@@ -73,7 +58,29 @@ class CreateRepayStateful(CreateLoanStateful):
         note(f"repay: user={user}, debt_before={debt}, repay_amount={repay_amount}")
 
 
-class BorrowMoreStateful(CreateRepayStateful):
+class CreateLoanAgainStateful(CreateRepayStateful):
+    @precondition(lambda self: len(self.returning_borrowers()) > 0)
+    @rule(N=ticks, data=data())
+    def create_loan_again_rule(self, N, data):
+        note("[CREATE LOAN AGAIN]")
+        user = data.draw(
+            sampled_from(self.returning_borrowers()), label="returning_borrower"
+        )
+
+        collateral, debt = data.draw(
+            loan_amounts_for_create(self.controller, N),
+            label=f"loan_amounts_for_create(returning:{user})",
+        )
+
+        note(
+            f"creating loan again: N={N}, user={user}, collateral={collateral}, debt={debt}, "
+            f"collat_decs={self.collateral_token.decimals()}, loan_discount={self.controller.loan_discount()}"
+        )
+        event("stateful:create_loan:returning")
+        self.create_loan(user, collateral, debt, N)
+
+
+class BorrowMoreStateful(CreateLoanAgainStateful):
     @precondition(lambda self: len(self.users) > 0)
     @rule(data=data())
     def borrow_more_rule(self, data):
@@ -121,5 +128,6 @@ class ControllerStateful(BorrowMoreStateful):
 
 TestCreateLoan = CreateLoanStateful.TestCase
 TestCreateRepay = CreateRepayStateful.TestCase
+TestCreateLoanAgain = CreateLoanAgainStateful.TestCase
 TestBorrowMore = BorrowMoreStateful.TestCase
 TestControllerStateful = ControllerStateful.TestCase
