@@ -68,7 +68,7 @@ class VaultDepositorTargetMixin:
         assume(max_deposit > 0)
 
         min_required = self.min_vault_deposit()
-        token_decimals = int(self.vault_borrowed_token.decimals())
+        token_decimals = int(self.borrowed_token.decimals())
         upper_bound = min(max_deposit, 10**6 * 10**token_decimals)
         assume(min_required <= upper_bound)
 

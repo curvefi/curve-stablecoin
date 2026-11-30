@@ -53,7 +53,7 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.vault_users = []
         self.seen_vault_users = set()
         self.next_vault_user_id = 0
-        self.vault_borrowed_token = ERC20_MOCK_DEPLOYER.at(self.vault.borrowed_token())
+        assert self.vault.borrowed_token() == self.controller.borrowed_token()
 
     # ---------------- controller actions ----------------
 
@@ -199,9 +199,9 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         return MIN_ASSETS - current_assets
 
     def deposit_to_vault(self, user: str, amount: int):
-        boa.deal(self.vault_borrowed_token, user, amount)
+        boa.deal(self.borrowed_token, user, amount)
         with boa.env.prank(user):
-            max_approve(self.vault_borrowed_token, self.vault.address)
+            max_approve(self.borrowed_token, self.vault.address)
             self.vault.deposit(amount, user)
 
         if self.vault.balanceOf(user) > 0 and user not in self.vault_users:
@@ -210,9 +210,9 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
     def mint_vault_shares(self, user: str, shares: int):
         assets = self.vault.previewMint(shares)
-        boa.deal(self.vault_borrowed_token, user, assets)
+        boa.deal(self.borrowed_token, user, assets)
         with boa.env.prank(user):
-            max_approve(self.vault_borrowed_token, self.vault.address)
+            max_approve(self.borrowed_token, self.vault.address)
             self.vault.mint(shares, user)
 
         if self.vault.balanceOf(user) > 0 and user not in self.vault_users:

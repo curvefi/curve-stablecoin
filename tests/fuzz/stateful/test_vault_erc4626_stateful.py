@@ -19,13 +19,13 @@ class VaultERC4626Stateful(LlamalendStatefulBase):
         max_deposit = int(self.vault.maxDeposit(user))
         assume(max_deposit > 0)
 
-        token_decimals = int(self.vault_borrowed_token.decimals())
+        token_decimals = int(self.borrowed_token.decimals())
         upper_bound = min(max_deposit, 10**6 * 10**token_decimals)
         assume(upper_bound > 0)
         return data.draw(integers(min_value=1, max_value=upper_bound), label=label)
 
     def bounded_share_amount(self, data, user: str, label: str):
-        token_decimals = int(self.vault_borrowed_token.decimals())
+        token_decimals = int(self.borrowed_token.decimals())
         max_assets = min(int(self.vault.maxDeposit(user)), 10**6 * 10**token_decimals)
         assume(max_assets > 0)
 
@@ -43,21 +43,18 @@ class VaultERC4626Stateful(LlamalendStatefulBase):
         assets = self.bounded_asset_amount(data, receiver, "vault_deposit_assets")
 
         expected_shares = self.vault.previewDeposit(assets)
-        sender_before = self.vault_borrowed_token.balanceOf(sender)
+        sender_before = self.borrowed_token.balanceOf(sender)
         receiver_shares_before = self.vault.balanceOf(receiver)
         total_assets_before = self.vault.totalAssets()
 
-        boa.deal(self.vault_borrowed_token, sender, assets)
+        boa.deal(self.borrowed_token, sender, assets)
         with boa.env.prank(sender):
-            self.vault_borrowed_token.approve(self.vault.address, 2**256 - 1)
+            self.borrowed_token.approve(self.vault.address, 2**256 - 1)
             minted = self.vault.deposit(assets, receiver)
 
         assert minted == expected_shares
         assert self.vault.balanceOf(receiver) - receiver_shares_before == minted
-        assert (
-            sender_before + assets - self.vault_borrowed_token.balanceOf(sender)
-            == assets
-        )
+        assert sender_before + assets - self.borrowed_token.balanceOf(sender) == assets
         assert self.vault.totalAssets() >= total_assets_before + assets
         self.vault_users.append(receiver)
         event("stateful:vault:deposit_for")
@@ -75,9 +72,9 @@ class VaultERC4626Stateful(LlamalendStatefulBase):
         receiver_shares_before = self.vault.balanceOf(receiver)
         total_assets_before = self.vault.totalAssets()
 
-        boa.deal(self.vault_borrowed_token, sender, expected_assets)
+        boa.deal(self.borrowed_token, sender, expected_assets)
         with boa.env.prank(sender):
-            self.vault_borrowed_token.approve(self.vault.address, 2**256 - 1)
+            self.borrowed_token.approve(self.vault.address, 2**256 - 1)
             assets = self.vault.mint(shares, receiver)
 
         assert assets == expected_assets
@@ -100,14 +97,14 @@ class VaultERC4626Stateful(LlamalendStatefulBase):
         )
         expected_shares = self.vault.previewWithdraw(assets)
         shares_before = self.vault.balanceOf(user)
-        assets_before = self.vault_borrowed_token.balanceOf(user)
+        assets_before = self.borrowed_token.balanceOf(user)
 
         with boa.env.prank(user):
             burned = self.vault.withdraw(assets, user)
 
         assert burned == expected_shares
         assert shares_before - self.vault.balanceOf(user) == burned
-        assert self.vault_borrowed_token.balanceOf(user) - assets_before == assets
+        assert self.borrowed_token.balanceOf(user) - assets_before == assets
         if self.vault.balanceOf(user) == 0:
             self.vault_users.remove(user)
         event("stateful:vault:withdraw")
@@ -126,14 +123,14 @@ class VaultERC4626Stateful(LlamalendStatefulBase):
         )
         expected_assets = self.vault.previewRedeem(shares)
         shares_before = self.vault.balanceOf(user)
-        assets_before = self.vault_borrowed_token.balanceOf(user)
+        assets_before = self.borrowed_token.balanceOf(user)
 
         with boa.env.prank(user):
             assets = self.vault.redeem(shares, user)
 
         assert assets == expected_assets
         assert shares_before - self.vault.balanceOf(user) == shares
-        assert self.vault_borrowed_token.balanceOf(user) - assets_before == assets
+        assert self.borrowed_token.balanceOf(user) - assets_before == assets
         if self.vault.balanceOf(user) == 0:
             self.vault_users.remove(user)
         event("stateful:vault:redeem")
