@@ -1,3 +1,4 @@
+import math
 from decimal import Decimal
 
 from hypothesis import assume
@@ -33,6 +34,14 @@ MAX_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral
 # Min health margin (wei of borrowed token) for a loan (see min_loan_debt). Measured: create_loan
 # reverts only below ~1 wei of margin (tmp_dust_margin_sweep.py), 10x for safety.
 DUST_MARGIN_WEI = 10
+# Lowest band price (wei) a stateful market keeps down to STATEFUL_BAND_DEPTH bands below
+# its initial price. AMM.get_xy_up steps the band price down by (A - 1) / A with floor
+# division and divides by it, so health checks revert (division by zero) in bands where
+# it reaches 0. Known protocol limitation, not fixed: needs very low price x A.
+BAND_PRICE_FLOOR = 10**6
+# MAX_TICKS bands for the position plus 2 * A bands (~e^2 = 7.4x price) of slack
+# for collateral overshoot and lower debt.
+STATEFUL_BAND_DEPTH_PER_A = 2
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -45,7 +54,23 @@ def amm_fees_for_A(a: int):
 # Debt ceiling is a uint256 on-chain; generate as an integer
 debt_ceilings = integers(min_value=0, max_value=DEBT_CEILING_MAX)
 token_decimals = integers(min_value=2, max_value=18)
-prices = integers(min_value=int(1e12), max_value=int(1e24))
+MIN_PRICE = 10**12
+MAX_PRICE = 10**24
+prices = integers(min_value=MIN_PRICE, max_value=MAX_PRICE)
+
+
+def min_stateful_price(A: int) -> int:
+    """Lowest initial price whose deep bands keep a band price >= BAND_PRICE_FLOOR."""
+    depth = MAX_TICKS + STATEFUL_BAND_DEPTH_PER_A * A
+    return math.ceil(BAND_PRICE_FLOOR * math.exp(depth * math.log(A / (A - 1))))
+
+
+def stateful_prices(A: int) -> SearchStrategy[int]:
+    """`prices`, with the lower bound raised for low A (min_stateful_price)."""
+    return integers(
+        min_value=min(max(MIN_PRICE, min_stateful_price(A)), MAX_PRICE),
+        max_value=MAX_PRICE,
+    )
 
 # A simple strategy to initialize Llamalend using Hypothesis builds
 protocols = builds(Llamalend, initial_price=prices)
@@ -145,12 +170,13 @@ def lend_markets(
     draw,
     As=As,
     discounts=stateful_discounts(),
-    initial_prices=prices,
+    initial_prices=None,
 ):
     _A = draw(As)
     _fee = draw(amm_fees_for_A(_A))
     _loan_discount, _liq_discount = draw(discounts)
-    _price = draw(initial_prices)
+    # Default: price range depends on A, see min_stateful_price
+    _price = draw(initial_prices if initial_prices is not None else stateful_prices(_A))
 
     proto = Llamalend(initial_price=_price, deploy_mint=False)
 
