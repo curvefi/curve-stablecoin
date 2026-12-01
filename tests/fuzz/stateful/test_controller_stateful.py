@@ -13,6 +13,7 @@ from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
 from tests.fuzz.strategies import (
     loan_amounts_for_create,
     loan_increments_for_borrow_more,
+    min_loan_debt,
     ticks,
 )
 
@@ -43,11 +44,16 @@ class CreateRepayStateful(CreateLoanStateful):
         note("[REPAY]")
         borrower = data.draw(sampled_from(self.borrowers), label="repay_borrower")
 
-        debt = self.controller.debt(borrower)
+        debt = int(self.controller.debt(borrower))
         assume(debt > 0)
-        # Full repay is explicit: integers(1, debt) almost never hits debt exactly
-        partial = integers(min_value=1, max_value=debt - 1) if debt > 1 else just(debt)
-        repay_amount = data.draw(one_of(just(debt), partial), label="repay_amount")
+        # A partial repay leaves at least min_loan_debt; full repay is explicit,
+        # since integers(1, debt) almost never hits debt exactly
+        max_partial = debt - min_loan_debt(self.controller)
+        if max_partial >= 1:
+            amounts = one_of(just(debt), integers(min_value=1, max_value=max_partial))
+        else:
+            amounts = just(debt)
+        repay_amount = data.draw(amounts, label="repay_amount")
 
         self.repay(borrower, repay_amount)
         event("stateful:repay")

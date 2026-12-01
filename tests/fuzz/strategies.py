@@ -30,7 +30,7 @@ STATEFUL_MAX_BORROWABLE_HAIRCUT = WAD - 10**15
 LOAN_HEADROOM_SHARE = 16  # one created loan takes at most 1/16 of remaining headroom
 MIN_COLLATERAL_OVERSHOOT = 10**15  # at least 0.1% above min_collateral
 MAX_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral
-# Min health margin (wei of borrowed token) for a new loan. Measured: create_loan
+# Min health margin (wei of borrowed token) for a loan (see min_loan_debt). Measured: create_loan
 # reverts only below ~1 wei of margin (tmp_dust_margin_sweep.py), 10x for safety.
 DUST_MARGIN_WEI = 10
 
@@ -187,6 +187,22 @@ def lend_markets(
     return market
 
 
+def min_loan_debt(controller) -> int:
+    """
+    Smallest debt a stateful loan may be created with or left with after a partial repay.
+
+    A loan's health margin is ~debt * (loan_discount - liquidation_discount).
+    Below ~1 wei, AMM rounding makes the health check revert as unhealthy even though
+    min_collateral / max_borrowable accept the loan, so keep debt above that.
+    """
+    borrowed_token = ERC20_MOCK_DEPLOYER.at(controller.borrowed_token())
+    discount_gap = int(controller.loan_discount()) - int(
+        controller.liquidation_discount()
+    )
+    dust_floor = -(-DUST_MARGIN_WEI * WAD // discount_gap)  # ceil division
+    return max(10 ** int(borrowed_token.decimals()), dust_floor)
+
+
 @composite
 def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
     """
@@ -196,15 +212,7 @@ def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
     collateral from Controller.min_collateral plus a drawn overshoot, so the
     pair is valid by construction regardless of price or token decimals.
     """
-    borrowed_token = ERC20_MOCK_DEPLOYER.at(controller.borrowed_token())
-    # A new loan's health margin is ~debt * (loan_discount - liquidation_discount).
-    # Below ~1 wei, AMM rounding makes create_loan revert as unhealthy even though
-    # min_collateral / max_borrowable accept the loan, so keep debt above that.
-    discount_gap = int(controller.loan_discount()) - int(
-        controller.liquidation_discount()
-    )
-    dust_floor = -(-DUST_MARGIN_WEI * WAD // discount_gap)  # ceil division
-    min_debt = max(10 ** int(borrowed_token.decimals()), dust_floor)
+    min_debt = min_loan_debt(controller)
 
     available = int(controller.available_balance())
     try:

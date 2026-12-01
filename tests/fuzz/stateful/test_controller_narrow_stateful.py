@@ -8,6 +8,7 @@ from tests.fuzz.stateful.test_controller_stateful import ControllerStateful
 from tests.fuzz.strategies import (
     loan_amounts_for_create,
     loan_increments_for_borrow_more,
+    min_loan_debt,
     ticks,
     token_amounts,
 )
@@ -56,10 +57,12 @@ class HealthPreviewStateful(ControllerStateful):
             sampled_from(self.borrowers), label="health_preview_repay_borrower"
         )
         debt = int(self.controller.debt(borrower))
-        assume(debt > 1)
+        # Partial repay only, leaving at least min_loan_debt
+        max_partial = debt - min_loan_debt(self.controller)
+        assume(max_partial >= 1)
 
         repay_amount = data.draw(
-            integers(min_value=1, max_value=debt - 1),
+            integers(min_value=1, max_value=max_partial),
             label="health_preview_repay_amount",
         )
         preview = self.controller.repay_health_preview(
