@@ -269,7 +269,8 @@ def _deploy(
     print(f"  sUSG/USD: {price / 10**18:.6f}")
     # The oracle does not revert on a vault whose decimals differ from its asset's,
     # or that has a decimals offset: it reports a price off by a power of ten.
-    assert 10**18 <= price < 10**19, "oracle price is not 1e18-scaled"
+    # USG below $1 can take a correctly scaled price under 1, so the floor is 0.5.
+    assert 5 * 10**17 <= price < 10**19, "oracle price is not 1e18-scaled"
     assert oracle.ORACLE() == usg_adapter.address
     assert oracle.VAULT() == SUSG
 
