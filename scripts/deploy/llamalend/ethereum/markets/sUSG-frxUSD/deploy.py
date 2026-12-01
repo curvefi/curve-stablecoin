@@ -5,15 +5,17 @@ Deploy the sUSG/frxUSD LlamaLend V2 market on Ethereum Mainnet.
 Borrowed token: frxUSD. Collateral: sUSG (Tangent's ERC4626 savings vault on USG).
 
 Per market this deploys, in order:
-    1. ERC4626EMAOracle(sUSG, 866) -> USG per sUSG.
+    1. UsgAggregatorAdapter() -> USD per USG: Tangent's aggregator of USG's
+       Curve pools (their EMA prices weighted by LP supply), capped at 1.
+    2. ERC4626EMAWrapper(adapter, sUSG, 866) -> USD per sUSG.
          Share-price increases are smoothed; falls pass through immediately.
-         There is no base oracle. USG and frxUSD are each counted at $1.
-    2. DeltaPPSRateCalculator(sUSG) -> growth of sUSG's share price across
+         frxUSD is counted at $1.
+    3. DeltaPPSRateCalculator(sUSG) -> growth of sUSG's share price across
        up to 7 daily records.
-    3. HyperbolicDynamicMP(controller, rate_calculator, curve params...) -
+    4. HyperbolicDynamicMP(controller, rate_calculator, curve params...) -
        borrow rate follows sUSG's realized yield.
-    4. factory.create(frxUSD, sUSG, ... oracle, monetary_policy, supply_limit).
-    5. GaugeFactory.deploy_gauge(vault) - liquidity gauge over the vault's ERC4626
+    5. factory.create(frxUSD, sUSG, ... oracle, monetary_policy, supply_limit).
+    6. GaugeFactory.deploy_gauge(vault) - liquidity gauge over the vault's ERC4626
        shares, i.e. the lender side of CRV emissions.
 
 create() stores the rate calculator's first record, and the borrow cap stays
@@ -79,7 +81,10 @@ GAUGE_FACTORY = "0x64e1a69732fAC63F6790b3d8a34C5D713cC623E6"
 EMA_TIME = 866
 
 # --- Contract sources ---
-ERC4626_EMA_ORACLE = "curve_stablecoin/price_oracles/v2/ERC4626EMAOracle.vy"
+USG_AGGREGATOR_ADAPTER = (
+    "curve_stablecoin/price_oracles/v2/adapters/UsgAggregatorAdapter.vy"
+)
+ERC4626_EMA_WRAPPER = "curve_stablecoin/price_oracles/v2/ERC4626EMAWrapper.vy"
 RATE_CALCULATOR = (
     "curve_stablecoin/mpolicies/v2/rate_calculators/DeltaPPSRateCalculator.vy"
 )
@@ -252,19 +257,26 @@ def _deploy(
         voting = boa.from_etherscan(dao["voting"], api_key=etherscan_api_key)
         assert voting.canCreateNewVote(deployer), "Deployer is not eligible to propose"
 
-    # 1. Share-price oracle, read directly on sUSG.
-    oracle = boa.load_partial(ERC4626_EMA_ORACLE).deploy(SUSG, EMA_TIME)
+    # 1. USG price: Tangent's pool aggregator, capped at 1.
+    usg_adapter = boa.load_partial(USG_AGGREGATOR_ADAPTER).deploy()
+    # 2. Oracle: the USG price times sUSG's share price.
+    oracle = boa.load_partial(ERC4626_EMA_WRAPPER).deploy(
+        usg_adapter.address, SUSG, EMA_TIME
+    )
+    usg_price = usg_adapter.price()
     price = oracle.price()
-    print(f"  sUSG/USG: {price / 10**18:.6f}")
+    print(f"  USG/USD: {usg_price / 10**18:.6f}")
+    print(f"  sUSG/USD: {price / 10**18:.6f}")
     # The oracle does not revert on a vault whose decimals differ from its asset's,
     # or that has a decimals offset: it reports a price off by a power of ten.
     assert 10**18 <= price < 10**19, "oracle price is not 1e18-scaled"
+    assert oracle.ORACLE() == usg_adapter.address
     assert oracle.VAULT() == SUSG
 
-    # 2. Rate calculator reading the same vault.
+    # 3. Rate calculator reading the same vault.
     rate_calculator = boa.load_partial(RATE_CALCULATOR).deploy(SUSG)
 
-    # 3. Monetary policy, bound to the (precomputed) controller create() will deploy.
+    # 4. Monetary policy, bound to the (precomputed) controller create() will deploy.
     predicted_controller = _predict_controller(factory.address)
     monetary_policy = boa.load_partial(HYPERBOLIC_DYNAMIC_MP).deploy(
         predicted_controller,
@@ -275,7 +287,7 @@ def _deploy(
         RATE_SHIFT,
     )
 
-    # 4. Create the market (deploys vault, controller, amm and wires everything).
+    # 5. Create the market (deploys vault, controller, amm and wires everything).
     assert _predict_controller(factory.address) == predicted_controller, (
         "Factory nonce changed; deploy a new monetary policy before creating the market"
     )
@@ -299,7 +311,7 @@ def _deploy(
     # create() saved the rate through the policy, which stored the first record.
     assert rate_calculator.pps_records(0)[1] > 0, "first rate record not stored"
 
-    # 5. Deploy the vault liquidity gauge permissionlessly.
+    # 6. Deploy the vault liquidity gauge permissionlessly.
     gauge_factory = boa.load_vyi(GAUGE_FACTORY_INTERFACE).at(GAUGE_FACTORY)
     gauge_addr = to_checksum_address(
         str(gauge_factory.deploy_gauge(vault_addr, sender=deployer))
@@ -322,6 +334,7 @@ def _deploy(
         "market": "sUSG/frxUSD",
         "factory": factory.address,
         "configurator": configurator.address,
+        "usg_adapter": usg_adapter.address,
         "price_oracle": oracle.address,
         "rate_calculator": rate_calculator.address,
         "monetary_policy": monetary_policy.address,
@@ -345,6 +358,7 @@ def _deploy(
             "borrow_cap": borrow_cap,
             "admin_fee": admin_fee,
             "gauge_factory": GAUGE_FACTORY,
+            "initial_usg_price": usg_price,
             "initial_price": price,
         },
     }
@@ -379,6 +393,7 @@ def _deploy(
     print(f"Controller borrow cap    : {borrow_cap / 10**18:,.0f} frxUSD")
     print(f"Controller admin fee     : {admin_fee / 10**16:g}%")
     print("Market:", report["market"])
+    print("USG Adapter:", usg_adapter.address)
     print("Price Oracle:", oracle.address, f"(price={price / 10**18:.6f})")
     print("Rate Calculator:", rate_calculator.address)
     print("Monetary Policy:", monetary_policy.address)

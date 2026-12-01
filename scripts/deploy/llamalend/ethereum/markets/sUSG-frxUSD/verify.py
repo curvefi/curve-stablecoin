@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Verify the sUSG/frxUSD market's oracle, rate calculator and monetary policy
-on Etherscan (Mainnet).
+"""Verify the sUSG/frxUSD market's oracle stack, rate calculator and monetary
+policy on Etherscan (Mainnet).
 
 Reads the deployment report written by
     deploy.py
 and submits source + constructor args for each contract that script deploys
 directly:
-    1. ERC4626EMAOracle        (price_oracle)    -- ctor: (sUSG, ema_time)
-    2. DeltaPPSRateCalculator  (rate_calculator) -- ctor: (sUSG)
-    3. HyperbolicDynamicMP     (monetary_policy) -- ctor: (controller,
+    1. UsgAggregatorAdapter    (usg_adapter)     -- ctor: ()
+    2. ERC4626EMAWrapper       (price_oracle)    -- ctor: (usg_adapter, sUSG, ema_time)
+    3. DeltaPPSRateCalculator  (rate_calculator) -- ctor: (sUSG)
+    4. HyperbolicDynamicMP     (monetary_policy) -- ctor: (controller,
                                                     rate_calculator, target_util,
                                                     low, high, rate_shift)
 
@@ -39,7 +40,10 @@ from eth_abi import encode
 # Contract sources (must match deploy.py)
 # ---------------------------------------------------------------------------
 
-ERC4626_EMA_ORACLE_SRC = "curve_stablecoin/price_oracles/v2/ERC4626EMAOracle.vy"
+USG_AGGREGATOR_ADAPTER_SRC = (
+    "curve_stablecoin/price_oracles/v2/adapters/UsgAggregatorAdapter.vy"
+)
+ERC4626_EMA_WRAPPER_SRC = "curve_stablecoin/price_oracles/v2/ERC4626EMAWrapper.vy"
 RATE_CALCULATOR_SRC = (
     "curve_stablecoin/mpolicies/v2/rate_calculators/DeltaPPSRateCalculator.vy"
 )
@@ -129,7 +133,7 @@ def _decollide(sources: dict[str, str]) -> dict[str, str]:
 
     Vyper's `vyper-json` keys contract uniqueness on the *basename stem*, so two
     files sharing a name (e.g. `curve_stablecoin/constants.vy` and
-    `curve_std/constants.vy`, both pulled in by ERC4626EMAOracle via the `ema`
+    `curve_std/constants.vy`, both pulled in by ERC4626EMAWrapper via the `ema`
     module) raise "Contract namespace collision" and the compile aborts - which
     Etherscan reports as "Unable to locate a matching contract".
 
@@ -328,6 +332,7 @@ def main() -> None:
         raise SystemExit(f"{deployment_path} is a dry-run report (fork addresses)")
     params = deployment["params"]
 
+    usg_adapter_addr = deployment["usg_adapter"]
     oracle_addr = deployment["price_oracle"]
     rate_calculator_addr = deployment["rate_calculator"]
     monetary_policy_addr = deployment["monetary_policy"]
@@ -345,13 +350,26 @@ def main() -> None:
 
     contracts = [
         (
-            oracle_addr,
-            "ERC4626EMAOracle (Vyper 0.4.3)",
-            f"{ERC4626_EMA_ORACLE_SRC}:ERC4626EMAOracle",
-            vy_json(ERC4626_EMA_ORACLE_SRC),
+            usg_adapter_addr,
+            "UsgAggregatorAdapter (Vyper 0.4.3)",
+            f"{USG_AGGREGATOR_ADAPTER_SRC}:UsgAggregatorAdapter",
+            vy_json(USG_AGGREGATOR_ADAPTER_SRC),
             "vyper:0.4.3",
             "vyper-json",
-            encode(["address", "uint256"], [collateral, ema_time]).hex(),
+            "",
+            "1",
+        ),
+        (
+            oracle_addr,
+            "ERC4626EMAWrapper (Vyper 0.4.3)",
+            f"{ERC4626_EMA_WRAPPER_SRC}:ERC4626EMAWrapper",
+            vy_json(ERC4626_EMA_WRAPPER_SRC),
+            "vyper:0.4.3",
+            "vyper-json",
+            encode(
+                ["address", "address", "uint256"],
+                [usg_adapter_addr, collateral, ema_time],
+            ).hex(),
             "1",
         ),
         (
