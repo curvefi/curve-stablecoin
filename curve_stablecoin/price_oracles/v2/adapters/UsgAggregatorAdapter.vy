@@ -9,8 +9,10 @@
      The aggregator is a copy of Curve's crvUSD price aggregator
      (AggregatorStablePriceV3) over USG's Curve pools, with the minimum pool
      size lowered to 20,000 LP tokens. It weights the pools' EMA prices by
-     their LP supply and counts the coin USG is paired with (USDC, frxUSD) as
-     one dollar. Its admin, Tangent's multisig, can add and remove pools.
+     an average of their LP supply and counts the coin USG is paired with
+     (USDC, frxUSD) as one dollar. If no pool reaches the minimum size it
+     returns 1, so USG is then valued at $1 even during a depeg. Its admin,
+     Tangent's multisig, can add and remove pools.
      This adapter adds no EMA; upstream call failures propagate to the caller.
 @custom:security security@curve.finance
 @custom:kill There is no need to kill this contract, just kill the underlying market
@@ -34,5 +36,5 @@ def price() -> uint256:
 
 @external
 def price_w() -> uint256:
-    """@notice Same as price(), and lets the aggregator update its TVL averages."""
+    """@notice Capped dollars per USG; the aggregator stores this block's price and supply averages."""
     return min(WAD, extcall USG_AGGREGATOR.price_w())
