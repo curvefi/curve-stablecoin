@@ -229,7 +229,8 @@ def _deploy(
         # The factory/configurator admin is the eDAO proxy; the vote calls
         # EDAO_PROXY.execute(configurator, calldata) from the Ownership agent.
         proxy_addr = to_checksum_address(EDAO_PROXY)
-        if dry_run and factory.admin() == OLD_EDAO_PROXY:
+        handoff_pending = factory.admin() == OLD_EDAO_PROXY
+        if dry_run and handoff_pending:
             # Rehearse the DAO handoff on forks taken before the migration vote.
             old_proxy = boa.from_etherscan(OLD_EDAO_PROXY, api_key=etherscan_api_key)
             with boa.env.prank(agent):
@@ -241,9 +242,15 @@ def _deploy(
                     configurator.address,
                     configurator.set_owner.prepare_calldata(proxy_addr),
                 )
-        assert configurator.default_admin() == factory.admin() == proxy_addr, (
-            f"The unified eDAO proxy {proxy_addr} must own the Configurator and factory"
-        )
+        elif handoff_pending:
+            # A live vote proposed before the handoff can execute only after it.
+            print(
+                "  NOTE: the old eDAO proxy still owns the factory and Configurator; "
+                "the activation vote can execute only after the handoff vote"
+            )
+        assert (handoff_pending and not dry_run) or (
+            configurator.default_admin() == factory.admin() == proxy_addr
+        ), f"The unified eDAO proxy {proxy_addr} must own the Configurator and factory"
         proxy = boa.from_etherscan(
             proxy_addr, name="eDAOProxy", api_key=etherscan_api_key
         )
