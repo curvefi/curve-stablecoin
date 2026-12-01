@@ -113,7 +113,8 @@ ADMIN_FEE = 10**17  # 10%
 GAUGE_CONTROLLER = "0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB"
 # Factory/Configurator admin. The Ownership agent reaches the Configurator through
 # EDAO_PROXY.execute(configurator, calldata).
-EDAO_PROXY = "0xeDA020b067872717901916a3B8C724C21f6080d1"
+EDAO_PROXY = "0xeDA010c47aeF0574fe98D02B0de3648f81Daf149"
+OLD_EDAO_PROXY = "0xeDA020b067872717901916a3B8C724C21f6080d1"
 VOTE_DAO = curve_dao.DAO.OWNERSHIP
 
 
@@ -143,15 +144,6 @@ def _predict_controller(factory_addr: str) -> str:
     return to_checksum_address(
         generate_contract_address(to_canonical_address(factory_addr), nonce + 2)
     )
-
-
-def _proxy_owner(proxy) -> str | None:
-    """Owner of the eDAO proxy, if it exposes a common owner getter."""
-    for getter in ("owner", "admin", "agent"):
-        fn = getattr(proxy, getter, None)
-        if fn is not None:
-            return to_checksum_address(str(fn()))
-    return None
 
 
 def _create_activation_vote(
@@ -237,23 +229,26 @@ def _deploy(
         # The factory/configurator admin is the eDAO proxy; the vote calls
         # EDAO_PROXY.execute(configurator, calldata) from the Ownership agent.
         proxy_addr = to_checksum_address(EDAO_PROXY)
-        assert to_checksum_address(str(factory.admin())) == proxy_addr, (
-            f"Factory admin is {factory.admin()}, expected the eDAO proxy {proxy_addr}"
+        if dry_run and factory.admin() == OLD_EDAO_PROXY:
+            # Rehearse the DAO handoff on forks taken before the migration vote.
+            old_proxy = boa.from_etherscan(OLD_EDAO_PROXY, api_key=etherscan_api_key)
+            with boa.env.prank(agent):
+                old_proxy.execute(
+                    factory.address,
+                    factory.transfer_ownership.prepare_calldata(proxy_addr),
+                )
+                old_proxy.execute(
+                    configurator.address,
+                    configurator.set_owner.prepare_calldata(proxy_addr),
+                )
+        assert configurator.default_admin() == factory.admin() == proxy_addr, (
+            f"The unified eDAO proxy {proxy_addr} must own the Configurator and factory"
         )
         proxy = boa.from_etherscan(
             proxy_addr, name="eDAOProxy", api_key=etherscan_api_key
         )
         assert hasattr(proxy, "execute"), "eDAO proxy has no execute() method"
-        owner = _proxy_owner(proxy)
-        if owner is None:
-            print(
-                "  WARNING: could not read the eDAO proxy owner; "
-                "the dry-run vote simulation is the check"
-            )
-        else:
-            assert owner == agent, (
-                f"eDAO proxy is owned by {owner}, not the Ownership agent {agent}"
-            )
+        assert proxy.dao() == agent, "eDAO proxy DAO must be the Ownership agent"
         voting = boa.from_etherscan(dao["voting"], api_key=etherscan_api_key)
         assert voting.canCreateNewVote(deployer), "Deployer is not eligible to propose"
 
