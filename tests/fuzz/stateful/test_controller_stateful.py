@@ -128,6 +128,10 @@ class ControllerStateful(BorrowMoreStateful):
             label="remove_collateral_amount",
         )
 
+        note(
+            f"remove collateral: borrower={borrower}, collateral={collateral}, "
+            f"min_collateral={min_coll}, debt={debt}, N={N}, d_collateral={d_collateral}"
+        )
         self.remove_collateral(borrower, d_collateral)
         event("stateful:remove_collateral")
 
