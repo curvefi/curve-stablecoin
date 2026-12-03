@@ -29,7 +29,6 @@ from tests.utils.protocols import Llamalend
 DEBT_CEILING_MAX = 10**8 * 10**18  # TODO this has to go
 STATEFUL_MAX_BORROWABLE_HAIRCUT = WAD - 10**15
 LOAN_HEADROOM_SHARE = 16  # one created loan takes at most 1/16 of remaining headroom
-MIN_COLLATERAL_OVERSHOOT = 10**15  # at least 0.1% above min_collateral
 MAX_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral
 # Min health margin (wei of borrowed token) for a loan (see min_loan_debt). Measured: create_loan
 # reverts only below ~1 wei of margin (tmp_dust_margin_sweep.py), 10x for safety.
@@ -254,10 +253,8 @@ def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
     debt = draw(integers(min_value=min_debt, max_value=max_debt))
 
     min_coll = int(controller.min_collateral(debt, N))
-    overshoot = draw(
-        integers(min_value=MIN_COLLATERAL_OVERSHOOT, max_value=MAX_COLLATERAL_OVERSHOOT)
-    )
-    collateral = min_coll * (WAD + overshoot) // WAD + 1
+    overshoot = draw(integers(min_value=0, max_value=MAX_COLLATERAL_OVERSHOOT))
+    collateral = min_coll * (WAD + overshoot) // WAD
     return collateral, debt
 
 
