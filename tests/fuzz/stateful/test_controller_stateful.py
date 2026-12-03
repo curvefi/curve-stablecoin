@@ -122,9 +122,9 @@ class ControllerStateful(BorrowMoreStateful):
             return
         removable = collateral - min_coll
 
-        min_remove = max(1, removable // 64)
+        # Removing exactly down to min_collateral is explicit, since integers() rarely hits the max
         d_collateral = data.draw(
-            integers(min_value=min_remove, max_value=removable),
+            one_of(just(removable), integers(min_value=1, max_value=removable)),
             label="remove_collateral_amount",
         )
 
