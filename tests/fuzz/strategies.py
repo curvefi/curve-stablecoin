@@ -8,6 +8,7 @@ from hypothesis.strategies import (
     composite,
     decimals,
     integers,
+    one_of,
     builds,
 )
 
@@ -29,18 +30,21 @@ from tests.utils.protocols import Llamalend
 DEBT_CEILING_MAX = 10**8 * 10**18  # TODO this has to go
 STATEFUL_MAX_BORROWABLE_HAIRCUT = WAD - 10**15
 LOAN_HEADROOM_SHARE = 16  # one created loan takes at most 1/16 of remaining headroom
-MAX_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral
+MAX_COLLATERAL_RATIO = 200  # create_loan collateral up to 200x min_collateral
+MAX_COLLATERAL_OVERSHOOT = (MAX_COLLATERAL_RATIO - 1) * WAD
+NEAR_MIN_COLLATERAL_OVERSHOOT = WAD  # up to 2x min_collateral, kept common in the mix
 # Min health margin (wei of borrowed token) for a loan (see min_loan_debt). Measured: create_loan
 # reverts only below ~1 wei of margin (tmp_dust_margin_sweep.py), 10x for safety.
 DUST_MARGIN_WEI = 10
-# Lowest band price (wei) a stateful market keeps down to STATEFUL_BAND_DEPTH bands below
+# Lowest band price (wei) a stateful market keeps down to the stateful band depth below
 # its initial price. AMM.get_xy_up steps the band price down by (A - 1) / A with floor
 # division and divides by it, so health checks revert (division by zero) in bands where
 # it reaches 0. Known protocol limitation, not fixed: needs very low price x A.
 BAND_PRICE_FLOOR = 10**6
-# MAX_TICKS bands for the position plus 2 * A bands (~e^2 = 7.4x price) of slack
-# for collateral overshoot and lower debt.
-STATEFUL_BAND_DEPTH_PER_A = 2
+# MAX_TICKS bands for the position plus enough bands of slack for its top band to start
+# this many times (in price) below a min_collateral loan: collateral overshoot up to
+# MAX_COLLATERAL_RATIO, with a 2x margin for add_collateral and partial repays.
+STATEFUL_DEPTH_PRICE_RATIO = 2 * MAX_COLLATERAL_RATIO
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -60,8 +64,9 @@ prices = integers(min_value=MIN_PRICE, max_value=MAX_PRICE)
 
 def min_stateful_price(A: int) -> int:
     """Lowest initial price whose deep bands keep a band price >= BAND_PRICE_FLOOR."""
-    depth = MAX_TICKS + STATEFUL_BAND_DEPTH_PER_A * A
-    return math.ceil(BAND_PRICE_FLOOR * math.exp(depth * math.log(A / (A - 1))))
+    log_step = math.log(A / (A - 1))
+    depth = MAX_TICKS + math.ceil(math.log(STATEFUL_DEPTH_PRICE_RATIO) / log_step)
+    return math.ceil(BAND_PRICE_FLOOR * math.exp(depth * log_step))
 
 
 def stateful_prices(A: int) -> SearchStrategy[int]:
@@ -70,6 +75,7 @@ def stateful_prices(A: int) -> SearchStrategy[int]:
         min_value=min(max(MIN_PRICE, min_stateful_price(A)), MAX_PRICE),
         max_value=MAX_PRICE,
     )
+
 
 # A simple strategy to initialize Llamalend using Hypothesis builds
 protocols = builds(Llamalend, initial_price=prices)
@@ -253,7 +259,12 @@ def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
     debt = draw(integers(min_value=min_debt, max_value=max_debt))
 
     min_coll = int(controller.min_collateral(debt, N))
-    overshoot = draw(integers(min_value=0, max_value=MAX_COLLATERAL_OVERSHOOT))
+    overshoot = draw(
+        one_of(
+            integers(min_value=0, max_value=NEAR_MIN_COLLATERAL_OVERSHOOT),
+            integers(min_value=0, max_value=MAX_COLLATERAL_OVERSHOOT),
+        )
+    )
     collateral = min_coll * (WAD + overshoot) // WAD
     return collateral, debt
 
