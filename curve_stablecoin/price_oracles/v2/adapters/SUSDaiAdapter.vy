@@ -9,10 +9,13 @@
      a bridged share of the Arbitrum vault and has no `convertToAssets` of its
      own; the feed posts the vault's rate every 24 hours or on a 0.5% move.
 
-     Calls revert when the feed's answer is older than MAX_AGE or outside
-     [MIN_ANSWER, MAX_ANSWER]. The range rejects a mis-scaled answer: the feed's
-     first answers (23 June 2026) were 1e18 times too large. Below MIN_ANSWER the
-     market stops pricing instead of liquidating at a wrong price.
+     The latest answer is used whatever its age, as `ChainlinkEMA` does: if the
+     feed stops, the rate stays where it last stood and the market keeps working.
+
+     Calls revert when the answer is outside [MIN_ANSWER, MAX_ANSWER]. The range
+     rejects a mis-scaled answer: the feed's first answers (23 June 2026) were
+     1e18 times too large. Below MIN_ANSWER the market stops pricing instead of
+     liquidating at a wrong price.
 
      The result is in USDai, 18 decimals like sUSDai, so `convertToAssets(1e18)`
      is a 1e18-scaled price, as `ERC4626EMAOracle` requires. The feed's decimals
@@ -31,8 +34,6 @@ interface AggregatorV3:
 
 
 FEED: public(constant(AggregatorV3)) = AggregatorV3(0x0fBE44B96320EBD455FF9CCE0781fA9A83Ddee7a)
-# The feed's heartbeat is 24 hours; six hours of slack.
-MAX_AGE: public(constant(uint256)) = 30 * 3600
 MIN_ANSWER: public(constant(int256)) = 5 * 10**17
 MAX_ANSWER: public(constant(int256)) = 2 * 10**18
 WAD: constant(uint256) = c.WAD
@@ -52,7 +53,6 @@ def _rate() -> uint256:
     updated_at: uint256 = 0
     answered_in_round: uint80 = 0
     round_id, answer, started_at, updated_at, answered_in_round = staticcall FEED.latestRoundData()
-    assert updated_at + MAX_AGE >= block.timestamp  # dev: stale rate
     assert answer >= MIN_ANSWER and answer <= MAX_ANSWER  # dev: rate out of range
     return convert(answer, uint256)
 

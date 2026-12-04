@@ -3,7 +3,6 @@ import pytest
 
 from tests.unitary.price_oracles.susdai_adapter.conftest import (
     FEED_ADDRESS,
-    MAX_AGE,
     MAX_ANSWER,
     MIN_ANSWER,
     MISSCALED_ANSWER,
@@ -15,7 +14,6 @@ from tests.utils.deployers import SUSDAI_ADAPTER_DEPLOYER
 
 def test_constants(adapter):
     assert adapter.FEED() == FEED_ADDRESS
-    assert adapter.MAX_AGE() == MAX_AGE
     assert adapter.MIN_ANSWER() == MIN_ANSWER
     assert adapter.MAX_ANSWER() == MAX_ANSWER
 
@@ -32,15 +30,10 @@ def test_scales_shares(adapter, shares):
     assert adapter.convertToAssets(shares) == shares * PINNED_ANSWER // WAD
 
 
-def test_accepts_answer_at_max_age(adapter, feed):
-    feed.set_answer(PINNED_ANSWER, boa.env.evm.patch.timestamp - MAX_AGE)
+@pytest.mark.parametrize("age", [0, 86400, 30 * 86400])
+def test_returns_answer_of_any_age(adapter, feed, age):
+    feed.set_answer(PINNED_ANSWER, boa.env.evm.patch.timestamp - age)
     assert adapter.convertToAssets(WAD) == PINNED_ANSWER
-
-
-def test_rejects_stale_answer(adapter, feed):
-    feed.set_answer(PINNED_ANSWER, boa.env.evm.patch.timestamp - MAX_AGE - 1)
-    with boa.reverts(dev="stale rate"):
-        adapter.convertToAssets(WAD)
 
 
 @pytest.mark.parametrize("answer", [MIN_ANSWER, WAD, PINNED_ANSWER, MAX_ANSWER])

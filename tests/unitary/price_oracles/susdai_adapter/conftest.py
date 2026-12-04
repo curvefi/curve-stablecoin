@@ -13,7 +13,6 @@ from tests.utils.deployers import SUSDAI_ADAPTER_DEPLOYER
 
 FEED_ADDRESS = "0x0fBE44B96320EBD455FF9CCE0781fA9A83Ddee7a"
 WAD = 10**18
-MAX_AGE = 30 * 3600
 MIN_ANSWER = 5 * 10**17
 MAX_ANSWER = 2 * 10**18
 # The feed's answer at Ethereum block 26,436,020 (17 November 2026).
@@ -51,7 +50,6 @@ def set_fail(_fail: bool):
 @view
 def latestRoundData() -> (uint80, int256, uint256, uint256, uint80):
     assert not self.fail, "feed unavailable"
-    # startedAt is 0, so an adapter that reads it instead of updatedAt goes stale.
     return self.round_id, self.answer, 0, self.updated_at, self.round_id
 """)
 

@@ -8,8 +8,8 @@ Arbitrum).
 Per market this deploys, in order:
     1. SUSDaiAdapter() -> sUSDai's exchange rate in USDai as `convertToAssets`,
        from Chainlink's SUSDAI / USDAI Exchange Rate feed. sUSDai on Ethereum has
-       no convertToAssets of its own. Calls revert when the answer is older than
-       30 hours or outside 0.5 to 2.0.
+       no convertToAssets of its own. Calls revert when the answer is outside 0.5
+       to 2.0; its age is not checked.
     2. ERC4626EMAOracle(adapter, 866) -> USDai per sUSDai.
          Rate increases are smoothed; falls pass through immediately.
          There is no base oracle. USDai and frxUSD are each counted at $1.
