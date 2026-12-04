@@ -116,12 +116,7 @@ class AddCollateralStateful(BorrowMoreStateful):
             sampled_from(self.borrowers), label="add_collateral_borrower"
         )
 
-        collateral, x, debt, N = self.controller.user_state(borrower)
-        # add_collateral reverts with "Underwater" while the loan holds borrowed tokens
-        if x > 0:
-            event("stateful:add_collateral:underwater")
-            return
-
+        collateral, _x, debt, N = self.controller.user_state(borrower)
         # Total collateral stays within the create_loan cap (MAX_COLLATERAL_RATIO x
         # min_collateral), which the band-depth floor (STATEFUL_DEPTH_PRICE_RATIO) covers
         min_coll = self.controller.min_collateral(debt, N, borrower)
