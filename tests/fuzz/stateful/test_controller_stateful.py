@@ -11,6 +11,7 @@ from hypothesis.strategies import (
 
 from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
 from tests.fuzz.strategies import (
+    MAX_COLLATERAL_RATIO,
     loan_amounts_for_create,
     loan_increments_for_borrow_more,
     min_loan_debt,
@@ -106,7 +107,44 @@ class BorrowMoreStateful(CreateLoanAgainStateful):
         event("stateful:borrow_more")
 
 
-class ControllerStateful(BorrowMoreStateful):
+class AddCollateralStateful(BorrowMoreStateful):
+    @precondition(lambda self: len(self.borrowers) > 0)
+    @rule(data=data())
+    def add_collateral_rule(self, data):
+        note("[ADD COLLATERAL]")
+        borrower = data.draw(
+            sampled_from(self.borrowers), label="add_collateral_borrower"
+        )
+
+        collateral, x, debt, N = self.controller.user_state(borrower)
+        # add_collateral reverts with "Underwater" while the loan holds borrowed tokens
+        if x > 0:
+            event("stateful:add_collateral:underwater")
+            return
+
+        # Total collateral stays within the create_loan cap (MAX_COLLATERAL_RATIO x
+        # min_collateral), which the band-depth floor (STATEFUL_DEPTH_PRICE_RATIO) covers
+        min_coll = self.controller.min_collateral(debt, N, borrower)
+        max_add = MAX_COLLATERAL_RATIO * min_coll - collateral
+        if max_add <= 0:
+            event("stateful:add_collateral:at_cap")
+            return
+
+        # Adding exactly up to the cap is explicit, since integers() rarely hits the max
+        d_collateral = data.draw(
+            one_of(just(max_add), integers(min_value=1, max_value=max_add)),
+            label="add_collateral_amount",
+        )
+
+        note(
+            f"add collateral: borrower={borrower}, collateral={collateral}, "
+            f"min_collateral={min_coll}, debt={debt}, N={N}, d_collateral={d_collateral}"
+        )
+        self.add_collateral(borrower, d_collateral)
+        event("stateful:add_collateral")
+
+
+class ControllerStateful(AddCollateralStateful):
     @precondition(lambda self: len(self.borrowers) > 0)
     @rule(data=data())
     def remove_collateral_rule(self, data):
@@ -140,4 +178,5 @@ TestCreateLoan = CreateLoanStateful.TestCase
 TestCreateRepay = CreateRepayStateful.TestCase
 TestCreateLoanAgain = CreateLoanAgainStateful.TestCase
 TestBorrowMore = BorrowMoreStateful.TestCase
+TestAddCollateral = AddCollateralStateful.TestCase
 TestControllerStateful = ControllerStateful.TestCase
