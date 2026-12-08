@@ -35,6 +35,12 @@ controller and vault operations, keeps local tracking in sync, and defines commo
 invariants. New stateful suites should add rules on top of this base instead of
 calling contracts directly from rules.
 
+The loan wrappers also check every action against its public health preview and
+check that (re)deposits and partial liquidations never credit the borrower more
+collateral than expected. The base changes the interest rate and borrow cap, and
+its invariants cover controller and AMM token backing and that total debt never
+exceeds the sum of user debts.
+
 `tests/fuzz/stateful/test_lend_controller_stateful.py` extends that controller
 machine family for vault behavior. `LendDepositStateful` adds deposits, and
 `LendControllerStateful` adds withdrawals.
@@ -45,9 +51,6 @@ making the baseline controller suite monolithic:
 - `test_vault_erc4626_stateful.py` covers ERC4626 vault paths such as
   `deposit`, `mint`, `withdraw`, `redeem`, receiver variants, owner variants,
   approvals, and preview return values.
-- `test_controller_narrow_stateful.py` covers controller health-preview oracles,
-  pure `add_collateral`, rate changes, borrow-cap changes, and debt-sum
-  conservation.
 - `test_amm_oracle_stateful.py` covers AMM accounting around observed bands and
   adiabatic oracle shifts that trade toward the old and new oracle prices.
 - `test_liquidation_stateful.py` targets partial liquidation, self-liquidation,
