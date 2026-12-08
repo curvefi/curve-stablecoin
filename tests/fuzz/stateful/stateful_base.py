@@ -265,6 +265,20 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         for lender in self.seen_lenders:
             assert (self.vault.balanceOf(lender) > 0) == (lender in self.lenders)
 
+    @invariant()
+    def controller_backing_invariant(self):
+        # Virtual available balance must track the borrowed tokens actually held
+        assert self.borrowed_token.balanceOf(self.controller) == (
+            self.controller.available_balance()
+        )
+
+    @invariant()
+    def amm_backing_invariant(self):
+        # The AMM must hold enough tokens to cover every position's share
+        positions = [self.controller.user_state(b) for b in self.borrowers]
+        assert self.collateral_token.balanceOf(self.amm) >= sum(p[0] for p in positions)
+        assert self.borrowed_token.balanceOf(self.amm) >= sum(p[1] for p in positions)
+
     @precondition(lambda self: len(self.borrowers) > 0)
     @rule()
     def liquidate(self):
