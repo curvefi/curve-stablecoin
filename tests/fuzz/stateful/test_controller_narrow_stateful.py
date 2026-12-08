@@ -1,7 +1,7 @@
 import boa
 import pytest
 from hypothesis import assume, event, note
-from hypothesis.stateful import invariant, precondition, rule
+from hypothesis.stateful import precondition, rule
 from hypothesis.strategies import data, integers, sampled_from
 
 from tests.fuzz.stateful.test_controller_stateful import ControllerStateful
@@ -160,12 +160,6 @@ class InterestAndCapsStateful(ControllerStateful):
         event("stateful:borrow_cap_change")
         if cap < total_debt:
             event("stateful:borrow_cap_change:below_debt")
-
-    @invariant()
-    def sum_of_debts(self):
-        summed = sum(int(self.controller.debt(borrower)) for borrower in self.borrowers)
-        total = int(self.controller.total_debt())
-        assert abs(summed - total) <= 100
 
 
 TestHealthPreview = HealthPreviewStateful.TestCase

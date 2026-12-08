@@ -273,6 +273,12 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         )
 
     @invariant()
+    def total_debt_invariant(self):
+        # debt() rounds up and total_debt() rounds down, so the total may only be under-reported
+        summed = sum(int(self.controller.debt(b)) for b in self.borrowers)
+        assert self.controller.total_debt() <= summed
+
+    @invariant()
     def amm_backing_invariant(self):
         # The AMM must hold enough tokens to cover every position's share
         positions = [self.controller.user_state(b) for b in self.borrowers]
