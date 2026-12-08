@@ -377,6 +377,30 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         for u, d0 in before.items():
             assert self.controller.debt(u) >= d0
 
+    @rule(rate=integers(min_value=0, max_value=10**18 // (365 * 86400)))
+    def change_rate(self, rate):
+        # Markets start at rate 0, so this is the only source of interest;
+        # time_forward then accrues it
+        note("[CHANGE RATE]")
+        self.set_rate(rate)
+        self.controller.save_rate()
+        event("stateful:rate_change")
+        if rate == 0:
+            event("stateful:rate_change:zero")
+
+    @rule(multiplier_bps=integers(min_value=0, max_value=20_000))
+    def change_borrow_cap(self, multiplier_bps):
+        # Caps from 0 to 2x the market size, including below total debt (borrowing blocked)
+        note("[CHANGE BORROW CAP]")
+        total_debt = int(self.controller.total_debt())
+        available = int(self.controller.available_balance())
+        cap = (total_debt + available) * multiplier_bps // 10_000
+        self.set_borrow_cap(cap)
+        assert self.controller.borrow_cap() == cap
+        event("stateful:borrow_cap_change")
+        if cap < total_debt:
+            event("stateful:borrow_cap_change:below_debt")
+
     @invariant()
     def open_borrowers_invariant(self):
         onchain_borrowers = self.open_borrowers()
