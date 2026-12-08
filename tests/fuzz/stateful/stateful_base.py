@@ -1,5 +1,5 @@
 import boa
-from hypothesis import assume, event, note
+from hypothesis import assume, event, note, target
 from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
@@ -42,6 +42,8 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.target_amm_volume = 0
         self.target_max_active_band_move = 0
         self.target_max_oracle_jump_bps = 0
+        self.max_dust = 0
+        self.max_preview_gap = 0
         self.collateral_token = ERC20_MOCK_DEPLOYER.at(
             self.controller.collateral_token()
         )
@@ -73,6 +75,14 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
     def create_loan(self, borrower: str, collateral: int, debt: int, N: int):
         boa.deal(self.collateral_token, borrower, collateral)
+        previews = {
+            full: int(
+                self.controller.create_loan_health_preview(
+                    collateral, debt, N, borrower, full
+                )
+            )
+            for full in (False, True)
+        }
         with boa.env.prank(borrower):
             self.collateral_token.approve(self.controller.address, MAX_UINT256)
             self.controller.create_loan(collateral, debt, N)
@@ -80,6 +90,32 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         if borrower not in self.borrowers:
             self.borrowers.append(borrower)
         self.seen_borrowers.add(borrower)
+
+        # Depositing into shared bands never credits more than was deposited
+        credited = int(self.controller.user_state(borrower)[0])
+        assert credited <= collateral
+        self.record_dust("create_loan", collateral - credited)
+
+        self.check_health_previews(borrower, previews)
+
+    def record_dust(self, action: str, dust: int):
+        self.max_dust = max(self.max_dust, dust)
+        if dust > 0:
+            event(f"stateful:dust:{action}")
+
+    def check_health_previews(self, borrower: str, previews: dict):
+        # One unit of x_down moves health by ~1e18 // debt: that's the abs tolerance.
+        # rel=1e-4 is inherited from the original suite (e161ee91) with no stated rationale
+        debt = int(self.controller.debt(borrower))
+        for full, preview in previews.items():
+            gap = abs(int(self.controller.health(borrower, full)) - preview)
+            # The raw gap scales with 1 / debt (1 unit of x_down is 1e12 at debt=1e6, 1 at
+            # debt=1e18), so its max would just steer target() towards tiny loans.
+            # Record it in units of x_down instead: 0-1 is plain rounding, ~N is per-band
+            # share rounding, far more is real preview divergence. Approximate for
+            # full=True, whose price-premium term doesn't scale with 1 / debt
+            self.max_preview_gap = max(self.max_preview_gap, gap * debt // 10**18)
+            assert gap <= max(1, 10**18 // debt, abs(preview) // 10_000)
 
     def repay(self, borrower: str, repay_amount: int):
         # Borrowed tokens already in the AMM (soft liquidation) count toward the repayment
@@ -284,6 +320,12 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         positions = [self.controller.user_state(b) for b in self.borrowers]
         assert self.collateral_token.balanceOf(self.amm) >= sum(p[0] for p in positions)
         assert self.borrowed_token.balanceOf(self.amm) >= sum(p[1] for p in positions)
+
+    def teardown(self):
+        # Steer the search towards the largest rounding loss and preview mismatch
+        target(getattr(self, "max_dust", 0), label="max_dust")
+        target(getattr(self, "max_preview_gap", 0), label="max_preview_gap")
+        super().teardown()
 
     @precondition(lambda self: len(self.borrowers) > 0)
     @rule()
