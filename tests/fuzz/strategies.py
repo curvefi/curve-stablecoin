@@ -45,6 +45,10 @@ BAND_PRICE_FLOOR = 10**6
 # this many times (in price) below a min_collateral loan: collateral overshoot up to
 # MAX_COLLATERAL_RATIO, with a 2x margin for add_collateral and partial repays.
 STATEFUL_DEPTH_PRICE_RATIO = 2 * MAX_COLLATERAL_RATIO
+# The stateful oracle trend keeps the price within this factor of its initial value
+# (a down trend reaches ~0.97**50 ~ 0.22x in a 50-step run). Loans placed after the
+# oracle has fallen sit this much lower, so the band depth covers it too.
+ORACLE_TREND_PRICE_RATIO = 8
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -65,7 +69,9 @@ prices = integers(min_value=MIN_PRICE, max_value=MAX_PRICE)
 def min_stateful_price(A: int) -> int:
     """Lowest initial price whose deep bands keep a band price >= BAND_PRICE_FLOOR."""
     log_step = math.log(A / (A - 1))
-    depth = MAX_TICKS + math.ceil(math.log(STATEFUL_DEPTH_PRICE_RATIO) / log_step)
+    depth = MAX_TICKS + math.ceil(
+        math.log(STATEFUL_DEPTH_PRICE_RATIO * ORACLE_TREND_PRICE_RATIO) / log_step
+    )
     return math.ceil(BAND_PRICE_FLOOR * math.exp(depth * log_step))
 
 

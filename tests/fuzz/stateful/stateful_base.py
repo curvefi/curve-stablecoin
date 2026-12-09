@@ -7,12 +7,19 @@ from hypothesis.stateful import (
     precondition,
     rule,
 )
-from hypothesis.strategies import integers, just, one_of
+from hypothesis.strategies import data, integers, just, one_of, sampled_from
 
-from tests.fuzz.strategies import lend_markets
+from tests.fuzz.strategies import ORACLE_TREND_PRICE_RATIO, lend_markets
 from tests.utils import max_approve
 from tests.utils.constants import MAX_UINT256, MIN_ASSETS, WAD
 from tests.utils.deployers import ERC20_MOCK_DEPLOYER
+
+# Oracle trend -> (percent chance of an up move, max up move bps, max down move bps)
+ORACLE_TRENDS = {
+    "up": (80, 300, 100),
+    "flat": (50, 100, 100),
+    "down": (20, 100, 300),
+}
 
 
 class LlamalendStatefulBase(RuleBasedStateMachine):
@@ -23,11 +30,19 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
     directly, so the on-chain state and the local model stay in sync.
     """
 
-    @initialize(market=lend_markets())
-    def initialize(self, market):
+    # Drawn once per example; a subclass can pin it, e.g. just("down")
+    oracle_trends = sampled_from(sorted(ORACLE_TRENDS))
+
+    @initialize(market=lend_markets(), data=data())
+    def initialize(self, market, data):
         self.initialize_market(market)
         self.initialize_vault(market)
+        # Drawn through data: decorator arguments can't see a subclass override
+        self.oracle_trend = data.draw(self.oracle_trends, label="oracle_trend")
+        self.initial_oracle_price = int(self.price_oracle.price())
+        note(f"oracle trend: {self.oracle_trend}")
         event("stateful:initialize")
+        event(f"stateful:oracle_trend:{self.oracle_trend}")
 
     def initialize_market(self, market):
         self.controller = market["controller"]
@@ -387,6 +402,34 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         event("stateful:rate_change")
         if rate == 0:
             event("stateful:rate_change:zero")
+
+    @rule(data=data())
+    def oracle_trend_move(self, data):
+        # Small oracle step along the run's trend, kept within ORACLE_TREND_PRICE_RATIO
+        # of the initial price (the band depth of stateful markets covers that range)
+        note("[ORACLE TREND MOVE]")
+        up_pct, max_up_bps, max_down_bps = ORACLE_TRENDS[self.oracle_trend]
+        up = data.draw(integers(min_value=0, max_value=99), label="oracle_move_roll") < up_pct
+        bps = data.draw(
+            integers(min_value=0, max_value=max_up_bps if up else max_down_bps),
+            label="oracle_move_bps",
+        )
+
+        before = int(self.price_oracle.price())
+        after = before * (10_000 + bps if up else 10_000 - bps) // 10_000
+        low = self.initial_oracle_price // ORACLE_TREND_PRICE_RATIO
+        high = self.initial_oracle_price * ORACLE_TREND_PRICE_RATIO
+        clamped = min(max(after, low), high)
+
+        with boa.env.prank(self.admin):
+            self.price_oracle.set_price(clamped)
+        self.record_oracle_jump(before, clamped)
+
+        direction = "up" if up else "down"
+        note(f"oracle move: {direction} {bps} bps, {before} -> {clamped}")
+        event(f"stateful:oracle_move:{self.oracle_trend}:{direction}")
+        if clamped != after:
+            event("stateful:oracle_move:at_bound")
 
     @rule(multiplier_bps=integers(min_value=0, max_value=20_000))
     def change_borrow_cap(self, multiplier_bps):

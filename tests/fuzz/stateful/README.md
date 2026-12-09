@@ -37,7 +37,9 @@ calling contracts directly from rules.
 
 The loan wrappers also check every action against its public health preview and
 check that (re)deposits and partial liquidations never credit the borrower more
-collateral than expected. The base changes the interest rate and borrow cap, and
+collateral than expected. The base changes the interest rate and borrow cap,
+moves the oracle price in small steps along a trend drawn once per example (up,
+down or flat; subclasses can pin it through `oracle_trends`), and
 its invariants cover controller and AMM token backing (against both user
 positions and band balances) and that total debt never exceeds the sum of user
 debts.
