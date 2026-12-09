@@ -441,6 +441,20 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         assert self.collateral_token.balanceOf(self.amm) >= sum(p[0] for p in positions)
         assert self.borrowed_token.balanceOf(self.amm) >= sum(p[1] for p in positions)
 
+    @invariant()
+    def amm_bands_backing_invariant(self):
+        # The AMM must hold enough tokens to cover every band; bands outside
+        # min_band..max_band are empty
+        x_sum = 0
+        y_sum = 0
+        for n in range(int(self.amm.min_band()), int(self.amm.max_band()) + 1):
+            x_sum += int(self.amm.bands_x(n))
+            y_sum += int(self.amm.bands_y(n))
+        borrowed_precision = 10 ** (18 - int(self.borrowed_token.decimals()))
+        collateral_precision = 10 ** (18 - int(self.collateral_token.decimals()))
+        assert self.borrowed_token.balanceOf(self.amm) * borrowed_precision >= x_sum
+        assert self.collateral_token.balanceOf(self.amm) * collateral_precision >= y_sum
+
     def teardown(self):
         # Steer the search towards the largest rounding loss and preview mismatch
         target(getattr(self, "max_dust", 0), label="max_dust")

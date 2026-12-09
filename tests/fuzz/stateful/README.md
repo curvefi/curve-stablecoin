@@ -38,8 +38,9 @@ calling contracts directly from rules.
 The loan wrappers also check every action against its public health preview and
 check that (re)deposits and partial liquidations never credit the borrower more
 collateral than expected. The base changes the interest rate and borrow cap, and
-its invariants cover controller and AMM token backing and that total debt never
-exceeds the sum of user debts.
+its invariants cover controller and AMM token backing (against both user
+positions and band balances) and that total debt never exceeds the sum of user
+debts.
 
 `tests/fuzz/stateful/test_lend_controller_stateful.py` extends that controller
 machine family for vault behavior. `LendDepositStateful` adds deposits, and
@@ -51,8 +52,8 @@ making the baseline controller suite monolithic:
 - `test_vault_erc4626_stateful.py` covers ERC4626 vault paths such as
   `deposit`, `mint`, `withdraw`, `redeem`, receiver variants, owner variants,
   approvals, and preview return values.
-- `test_amm_oracle_stateful.py` covers AMM accounting around observed bands and
-  adiabatic oracle shifts that trade toward the old and new oracle prices.
+- `test_amm_oracle_stateful.py` covers adiabatic oracle shifts that trade
+  toward the old and new oracle prices.
 - `test_liquidation_stateful.py` targets partial liquidation, self-liquidation,
   and callback liquidation rather than waiting for the baseline rules to find
   those states accidentally.

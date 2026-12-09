@@ -1,44 +1,12 @@
 import boa
 from hypothesis import assume, event, note
-from hypothesis.stateful import invariant, rule
+from hypothesis.stateful import rule
 from hypothesis.strategies import data, integers
 
-from tests.fuzz.stateful.test_targeted_stateful import (
-    AmmVolumeTargetStateful,
-    TargetedMetricsMixin,
-)
+from tests.fuzz.stateful.test_targeted_stateful import TargetedMetricsMixin
 from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
 from tests.fuzz.strategies import token_amounts
 from tests.utils import max_approve
-
-
-class AmmAccountingStateful(AmmVolumeTargetStateful):
-    """
-    AMM exchange target with solvency/accounting invariants from the old AMM
-    stateful suites.
-    """
-
-    def observed_bands(self):
-        active = int(self.amm.active_band())
-        bands = set(range(active - 16, active + 96))
-        for borrower in self.borrowers:
-            n1, n2 = self.amm.read_user_tick_numbers(borrower)
-            bands.update(range(int(n1), int(n2) + 1))
-        return bands
-
-    @invariant()
-    def amm_token_balances_cover_observed_bands(self):
-        borrowed_mul = 10 ** (18 - int(self.borrowed_token.decimals()))
-        collateral_mul = 10 ** (18 - int(self.collateral_token.decimals()))
-
-        x_sum = 0
-        y_sum = 0
-        for band in self.observed_bands():
-            x_sum += int(self.amm.bands_x(band))
-            y_sum += int(self.amm.bands_y(band))
-
-        assert self.borrowed_token.balanceOf(self.amm) * borrowed_mul >= x_sum
-        assert self.collateral_token.balanceOf(self.amm) * collateral_mul >= y_sum
 
 
 class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
@@ -134,5 +102,4 @@ class AdiabaticOracleStateful(TargetedMetricsMixin, LlamalendStatefulBase):
             event("stateful:adiabatic_oracle_shift:flat")
 
 
-TestAmmAccounting = AmmAccountingStateful.TestCase
 TestAdiabaticOracle = AdiabaticOracleStateful.TestCase
