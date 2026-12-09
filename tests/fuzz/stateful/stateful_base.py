@@ -57,7 +57,7 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         self.next_lender_id = 0
         assert self.vault.borrowed_token() == self.controller.borrowed_token()
 
-    # ---------------- controller actions ----------------
+    # ---------------- helpers ----------------
 
     def new_borrower(self, prefix: str = "borrower"):
         label = f"{prefix}_{self.next_borrower_id}"
@@ -72,6 +72,69 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         label = f"{prefix}_{self.next_lender_id}"
         self.next_lender_id += 1
         return label, boa.env.generate_address(label)
+
+    def record_dust(self, action: str, dust: int):
+        self.max_dust = max(self.max_dust, dust)
+        if dust > 0:
+            event(f"stateful:dust:{action}")
+
+    def record_active_band_move(self, before: int, after: int):
+        self.target_max_active_band_move = max(
+            self.target_max_active_band_move, abs(after - before)
+        )
+
+    def record_oracle_jump(self, before: int, after: int):
+        if before == 0:
+            return
+        jump_bps = abs(after - before) * 10_000 // before
+        self.target_max_oracle_jump_bps = max(self.target_max_oracle_jump_bps, jump_bps)
+
+    def record_amm_volume(self, i: int, amount: int):
+        if i == 0:
+            borrowed_decs = int(self.borrowed_token.decimals())
+            self.target_amm_volume += amount * 10 ** (18 - borrowed_decs)
+            return
+
+        collateral_decs = int(self.collateral_token.decimals())
+        price = int(self.amm.price_oracle())
+        self.target_amm_volume += amount * 10 ** (18 - collateral_decs) * price // WAD
+
+    def check_health_previews(self, borrower: str, previews: dict):
+        # One unit of x_down moves health by ~1e18 // debt: that's the abs tolerance.
+        # rel=1e-4 is inherited from the original suite (e161ee91) with no stated rationale
+        debt = int(self.controller.debt(borrower))
+        for full, preview in previews.items():
+            gap = abs(int(self.controller.health(borrower, full)) - preview)
+            # health + 1e18 = x_down * (1 - ld) / debt is ~1e18 for any healthy position,
+            # so the gap is already ~ the relative error in x_down (scaled by 1e18).
+            # Not gap / health: health is near 0 at the min_collateral edge, which would
+            # amplify the same error without bound. The gap's only size-dependent part is
+            # one unit of rounding (1e18 // debt, large for tiny loans); subtract it so
+            # target() looks for real preview divergence
+            excess_gap = max(0, gap - 10**18 // debt)
+            self.max_preview_gap = max(self.max_preview_gap, excess_gap)
+            assert gap <= max(1, 10**18 // debt, abs(preview) // 10_000)
+
+    def check_partial_withdrawal(self, borrower: str, expected: int):
+        # Partial liquidation withdraws a share of each band in place (no redeposit).
+        # Per band, with u = r * (sh - ds), v = r * ds, r = (y + 1) / (total_shares + DEAD):
+        # before - withdrawn = floor(u + v) - floor(v) = floor(u + frac(v)), while after
+        # = floor(u + frac(v) * k) with k < 1 the borrower's share of the remainder left
+        # in the band. So after <= before - withdrawn per band, and in token units too
+        # (floor(x - y) <= floor(x) - floor(y)): any excess would come from band-mates
+        credited = int(self.controller.user_state(borrower)[0])
+        assert credited <= expected
+        self.record_dust("liquidate", expected - credited)
+
+    def check_redeposit(self, action: str, borrower: str, expected: int):
+        # Collateral is (re)deposited into bands possibly shared with other users;
+        # shares round down, so the borrower may lose dust but must never be
+        # credited more than expected (that would come from band-mates)
+        credited = int(self.controller.user_state(borrower)[0])
+        assert credited <= expected
+        self.record_dust(action, expected - credited)
+
+    # ---------------- borrower actions ----------------
 
     def create_loan(self, borrower: str, collateral: int, debt: int, N: int):
         boa.deal(self.collateral_token, borrower, collateral)
@@ -93,101 +156,6 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
         self.check_redeposit("create_loan", borrower, collateral)
         self.check_health_previews(borrower, previews)
-
-    def record_dust(self, action: str, dust: int):
-        self.max_dust = max(self.max_dust, dust)
-        if dust > 0:
-            event(f"stateful:dust:{action}")
-
-    def check_health_previews(self, borrower: str, previews: dict):
-        # One unit of x_down moves health by ~1e18 // debt: that's the abs tolerance.
-        # rel=1e-4 is inherited from the original suite (e161ee91) with no stated rationale
-        debt = int(self.controller.debt(borrower))
-        for full, preview in previews.items():
-            gap = abs(int(self.controller.health(borrower, full)) - preview)
-            # health + 1e18 = x_down * (1 - ld) / debt is ~1e18 for any healthy position,
-            # so the gap is already ~ the relative error in x_down (scaled by 1e18).
-            # Not gap / health: health is near 0 at the min_collateral edge, which would
-            # amplify the same error without bound. The gap's only size-dependent part is
-            # one unit of rounding (1e18 // debt, large for tiny loans); subtract it so
-            # target() looks for real preview divergence
-            excess_gap = max(0, gap - 10**18 // debt)
-            self.max_preview_gap = max(self.max_preview_gap, excess_gap)
-            assert gap <= max(1, 10**18 // debt, abs(preview) // 10_000)
-
-    def repay(self, borrower: str, repay_amount: int):
-        # Borrowed tokens already in the AMM (soft liquidation) count toward the repayment
-        debt = int(self.controller.debt(borrower))
-        amm_borrowed = int(self.amm.get_sum_xy(borrower)[0])
-        closes = min(repay_amount, debt) + amm_borrowed >= debt
-
-        # Preview only for partial repays: the loan stays open and the preview's
-        # "debt > d_debt" requirement holds
-        previews = {}
-        collateral_before = int(self.controller.user_state(borrower)[0])
-        if not closes:
-            previews = {
-                full: int(
-                    self.controller.repay_health_preview(
-                        0, repay_amount, borrower, False, full
-                    )
-                )
-                for full in (False, True)
-            }
-
-        boa.deal(self.borrowed_token, borrower, repay_amount)
-        with boa.env.prank(borrower):
-            self.borrowed_token.approve(self.controller.address, MAX_UINT256)
-            self.controller.repay(repay_amount)
-
-        if closes:
-            self.borrowers.remove(borrower)
-        else:
-            # A partial repay keeps the collateral amount (redeposited or left in place)
-            self.check_redeposit("repay", borrower, collateral_before)
-            self.check_health_previews(borrower, previews)
-
-    def liquidate_borrower(self, borrower: str, frac: int = WAD, *callback):
-        # The controller rounds the liquidated debt up, so a partial liquidation can still close a dust loan
-        debt = int(self.controller.debt(borrower))
-        closes = debt - (debt * frac + WAD - 1) // WAD == 0
-
-        # Preview only for liquidations that leave the loan open (it requires frac < WAD);
-        # the caller decides which liquidation discount applies
-        previews = {}
-        collateral_before = int(self.controller.user_state(borrower)[0])
-        if not closes:
-            previews = {
-                full: int(
-                    self.controller.liquidate_health_preview(
-                        borrower, boa.env.eoa, frac, full
-                    )
-                )
-                for full in (False, True)
-            }
-
-        # Every liquidation path moves exactly the withdrawn collateral out of the AMM
-        amm_collateral_before = int(self.collateral_token.balanceOf(self.amm))
-        self.controller.liquidate(borrower, 0, frac, *callback)
-        taken = amm_collateral_before - int(self.collateral_token.balanceOf(self.amm))
-
-        if closes:
-            self.borrowers.remove(borrower)
-        else:
-            self.check_partial_withdrawal(borrower, collateral_before - taken)
-            self.check_health_previews(borrower, previews)
-        return closes
-
-    def check_partial_withdrawal(self, borrower: str, expected: int):
-        # Partial liquidation withdraws a share of each band in place (no redeposit).
-        # Per band, with u = r * (sh - ds), v = r * ds, r = (y + 1) / (total_shares + DEAD):
-        # before - withdrawn = floor(u + v) - floor(v) = floor(u + frac(v)), while after
-        # = floor(u + frac(v) * k) with k < 1 the borrower's share of the remainder left
-        # in the band. So after <= before - withdrawn per band, and in token units too
-        # (floor(x - y) <= floor(x) - floor(y)): any excess would come from band-mates
-        credited = int(self.controller.user_state(borrower)[0])
-        assert credited <= expected
-        self.record_dust("liquidate", expected - credited)
 
     def borrow_more(self, borrower: str, d_collateral: int, d_debt: int):
         boa.deal(self.collateral_token, borrower, d_collateral)
@@ -243,42 +211,70 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         )
         self.check_health_previews(borrower, previews)
 
-    def check_redeposit(self, action: str, borrower: str, expected: int):
-        # Collateral is (re)deposited into bands possibly shared with other users;
-        # shares round down, so the borrower may lose dust but must never be
-        # credited more than expected (that would come from band-mates)
-        credited = int(self.controller.user_state(borrower)[0])
-        assert credited <= expected
-        self.record_dust(action, expected - credited)
+    def repay(self, borrower: str, repay_amount: int):
+        # Borrowed tokens already in the AMM (soft liquidation) count toward the repayment
+        debt = int(self.controller.debt(borrower))
+        amm_borrowed = int(self.amm.get_sum_xy(borrower)[0])
+        closes = min(repay_amount, debt) + amm_borrowed >= debt
 
-    def set_borrow_cap(self, borrow_cap: int):
-        assert self.configurator is not None
-        self.configurator.set_borrow_cap(self.controller, borrow_cap, sender=self.admin)
+        # Preview only for partial repays: the loan stays open and the preview's
+        # "debt > d_debt" requirement holds
+        previews = {}
+        collateral_before = int(self.controller.user_state(borrower)[0])
+        if not closes:
+            previews = {
+                full: int(
+                    self.controller.repay_health_preview(
+                        0, repay_amount, borrower, False, full
+                    )
+                )
+                for full in (False, True)
+            }
 
-    def set_rate(self, rate: int):
-        assert self.monetary_policy is not None
-        self.monetary_policy.set_rate(rate)
+        boa.deal(self.borrowed_token, borrower, repay_amount)
+        with boa.env.prank(borrower):
+            self.borrowed_token.approve(self.controller.address, MAX_UINT256)
+            self.controller.repay(repay_amount)
 
-    def record_active_band_move(self, before: int, after: int):
-        self.target_max_active_band_move = max(
-            self.target_max_active_band_move, abs(after - before)
-        )
+        if closes:
+            self.borrowers.remove(borrower)
+        else:
+            # A partial repay keeps the collateral amount (redeposited or left in place)
+            self.check_redeposit("repay", borrower, collateral_before)
+            self.check_health_previews(borrower, previews)
 
-    def record_oracle_jump(self, before: int, after: int):
-        if before == 0:
-            return
-        jump_bps = abs(after - before) * 10_000 // before
-        self.target_max_oracle_jump_bps = max(self.target_max_oracle_jump_bps, jump_bps)
+    # ---------------- liquidator actions ----------------
 
-    def record_amm_volume(self, i: int, amount: int):
-        if i == 0:
-            borrowed_decs = int(self.borrowed_token.decimals())
-            self.target_amm_volume += amount * 10 ** (18 - borrowed_decs)
-            return
+    def liquidate_borrower(self, borrower: str, frac: int = WAD, *callback):
+        # The controller rounds the liquidated debt up, so a partial liquidation can still close a dust loan
+        debt = int(self.controller.debt(borrower))
+        closes = debt - (debt * frac + WAD - 1) // WAD == 0
 
-        collateral_decs = int(self.collateral_token.decimals())
-        price = int(self.amm.price_oracle())
-        self.target_amm_volume += amount * 10 ** (18 - collateral_decs) * price // WAD
+        # Preview only for liquidations that leave the loan open (it requires frac < WAD);
+        # the caller decides which liquidation discount applies
+        previews = {}
+        collateral_before = int(self.controller.user_state(borrower)[0])
+        if not closes:
+            previews = {
+                full: int(
+                    self.controller.liquidate_health_preview(
+                        borrower, boa.env.eoa, frac, full
+                    )
+                )
+                for full in (False, True)
+            }
+
+        # Every liquidation path moves exactly the withdrawn collateral out of the AMM
+        amm_collateral_before = int(self.collateral_token.balanceOf(self.amm))
+        self.controller.liquidate(borrower, 0, frac, *callback)
+        taken = amm_collateral_before - int(self.collateral_token.balanceOf(self.amm))
+
+        if closes:
+            self.borrowers.remove(borrower)
+        else:
+            self.check_partial_withdrawal(borrower, collateral_before - taken)
+            self.check_health_previews(borrower, previews)
+        return closes
 
     def liquidate_unhealthy_borrowers(self):
         positions = self.controller.users_to_liquidate(0, len(self.borrowers))
@@ -298,6 +294,16 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             self.liquidate_borrower(pos.user)
 
         assert len(self.controller.users_to_liquidate(0, len(self.borrowers))) == 0
+
+    # ---------------- admin actions ----------------
+
+    def set_borrow_cap(self, borrow_cap: int):
+        assert self.configurator is not None
+        self.configurator.set_borrow_cap(self.controller, borrow_cap, sender=self.admin)
+
+    def set_rate(self, rate: int):
+        assert self.monetary_policy is not None
+        self.monetary_policy.set_rate(rate)
 
     # ---------------- vault actions ----------------
 
@@ -358,13 +364,7 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         if self.vault.balanceOf(lender) == 0 and lender in self.lenders:
             self.lenders.remove(lender)
 
-    # ---------------- local model helpers ----------------
-
-    def open_borrowers(self):
-        n = self.controller.n_loans()
-        return [self.controller.loans(i) for i in range(n)]
-
-    # ---------------- invariants ----------------
+    # ---------------- rules ----------------
 
     @rule()
     def time_forward(self):
@@ -401,9 +401,12 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         if cap < total_debt:
             event("stateful:borrow_cap_change:below_debt")
 
+    # ---------------- invariants ----------------
+
     @invariant()
     def open_borrowers_invariant(self):
-        onchain_borrowers = self.open_borrowers()
+        n = self.controller.n_loans()
+        onchain_borrowers = [self.controller.loans(i) for i in range(n)]
         assert set(onchain_borrowers) == set(self.borrowers)
         assert len(onchain_borrowers) == len(self.borrowers)
         assert len(self.borrowers) == len(set(self.borrowers))
