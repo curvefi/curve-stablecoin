@@ -19,7 +19,7 @@ from tests.fuzz.strategies import (
     min_loan_debt,
     ticks,
 )
-from tests.utils.constants import WAD
+from tests.utils.constants import MAX_UINT256, WAD
 
 partial_frac = integers(min_value=1, max_value=WAD - 1)
 
@@ -239,6 +239,31 @@ class ControllerStateful(AddCollateralStateful):
         )
         self.remove_collateral(borrower, d_collateral)
         event("stateful:remove_collateral")
+
+    @precondition(lambda self: len(self.borrowers) > 0)
+    @rule(data=data())
+    def self_liquidation_rule(self, data):
+        # The borrower is approved for its own loan: no health check, and
+        # health_limit = 0 (f_remove = frac), so healthy loans can be liquidated too
+        note("[SELF LIQUIDATION]")
+        borrower = data.draw(sampled_from(self.borrowers), label="self_liquidation_borrower")
+        healthy = self.controller.health(borrower, True) >= 0
+
+        # Full liquidation is more likely; the roll shrinks towards it
+        full = data.draw(integers(min_value=0, max_value=3), label="self_liquidation_roll") < 3
+        frac = WAD if full else data.draw(partial_frac, label="self_liquidation_frac")
+        note(f"self-liquidating {borrower}: healthy={healthy}, frac={frac}")
+
+        required = int(self.controller.tokens_to_liquidate(borrower, frac, sender=borrower))
+        if required > 0:
+            boa.deal(self.borrowed_token, borrower, required)
+        with boa.env.prank(borrower):
+            self.borrowed_token.approve(self.controller.address, MAX_UINT256)
+            closes = self.liquidate_borrower(borrower, frac)
+
+        assert closes == (not self.controller.loan_exists(borrower))
+        event(f"stateful:liquidate:self:{'full' if full else 'partial'}")
+        event(f"stateful:liquidate:self:{'healthy' if healthy else 'unhealthy'}")
 
 
 TestCreateLoan = CreateLoanStateful.TestCase
