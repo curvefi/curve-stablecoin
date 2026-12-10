@@ -42,20 +42,14 @@ class CreateLoanStateful(LlamalendStatefulBase):
         event("stateful:create_loan:new")
         self.create_loan(borrower, collateral, debt, N)
 
-    # Re-decorated: an override without @rule would drop the rule
+    # Oracle moves and interest make loans unhealthy; a liquidator steps in at
+    # some later point, so actions on unhealthy loans also run in between
+    @precondition(
+        lambda self: len(self.controller.users_to_liquidate(0, len(self.borrowers))) > 0
+    )
     @rule(data=data())
-    def oracle_trend_move(self, data):
-        # Without trades, oracle moves are the only way a loan becomes unhealthy:
-        # liquidate it right away, as a liquidator would
-        super().oracle_trend_move(data)
-        self.liquidate_unhealthy_borrowers(data)
-
-    def liquidate_unhealthy_borrowers(self, data):
+    def liquidate_rule(self, data):
         positions = self.controller.users_to_liquidate(0, len(self.borrowers))
-        if len(positions) == 0:
-            event("stateful:liquidate:none")
-            return
-
         note("[HARD LIQUIDATE]")
         event("stateful:liquidate")
         partial = set()

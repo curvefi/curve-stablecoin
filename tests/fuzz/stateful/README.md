@@ -23,8 +23,8 @@ The current suite is useful but uneven.
 machine family. It runs against the single lending market initialized by the
 base and layers rules incrementally:
 
-- `CreateLoanStateful`: open loans only; unhealthy loans are liquidated after
-  every oracle move.
+- `CreateLoanStateful`: open loans, and liquidate unhealthy ones (made so by
+  oracle moves or interest).
 - `CreateRepayStateful`: open loans plus repayments.
 - `CreateLoanAgainStateful`: adds new loans for borrowers whose loan was closed.
 - `BorrowMoreStateful`: adds more borrowing and collateral.
