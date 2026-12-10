@@ -1,5 +1,5 @@
 import math
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal, localcontext
 
 from hypothesis import assume
 from hypothesis import note
@@ -238,6 +238,68 @@ def min_loan_debt(controller) -> int:
     )
     dust_floor = -(-DUST_MARGIN_WEI * WAD // discount_gap)  # ceil division
     return max(10 ** int(borrowed_token.decimals()), dust_floor)
+
+
+DEAD_SHARES = 1000
+REDEPOSIT_DEBT_MARGIN = 10**14  # 1e-14 relative safety margin of max_redeposit_debt
+
+
+def y_effective(collateral: int, N: int, discount: int, A: int) -> int:
+    """Python copy of Controller._get_y_effective (collateral at 18 decimals)."""
+    sqrt_band_ratio = math.isqrt(10**36 * A // (A - 1))
+    dead_discount = DEAD_SHARES * WAD // max(collateral // N, DEAD_SHARES)
+    d_y = collateral * (WAD - min(discount + dead_discount, WAD)) // (sqrt_band_ratio * N)
+    y = d_y
+    for _ in range(1, N):
+        d_y = d_y * (A - 1) // A
+        y += d_y
+    return y
+
+
+def max_redeposit_debt(controller, amm, user: str) -> int:
+    """
+    Max debt the user's collateral can hold when the loan is redeposited (partial repay),
+    or the current debt if the redeposit is not limited.
+
+    Controller._calculate_debt_n1 computes, with n0 = active_band and
+    r = y_eff * p_oracle_up(n0) // (D * BP + 1),
+    n1 = n0 + min(floor(wad_ln(r) / L), 1024 - N), L = wad_ln(A / (A - 1)),
+    and reverts unless p_oracle_up(n1) <= price_oracle. For n_t, the highest band
+    below the oracle, n1 >= n_t holds iff r >= exp(k * L) with k = n_t - n0, i.e.
+    D * BP + 1 <= y_eff * p_oracle_up(n0) / exp(k * L). Using p_oracle_up(n0) as the
+    contract does matters: p_oracle_up(n_t) is rounded on its own, which is ~1 / price
+    relative and large for low prices.
+    """
+    collateral, _x, debt, N = (int(v) for v in controller.user_state(user))
+    ns = amm.read_user_tick_numbers(user)
+    price_oracle = int(amm.price_oracle())
+    # Underwater loans are not redeposited; loans below the oracle already fit
+    if ns[0] <= amm.active_band_with_skip() or amm.p_oracle_up(ns[0]) <= price_oracle:
+        return debt
+
+    # The oracle is inside the loan's bands: its top band has to move down at least one band
+    n_t = ns[0] + 1
+    while amm.p_oracle_up(n_t) > price_oracle:
+        n_t += 1
+    n0 = int(amm.active_band())
+    k = n_t - n0
+    if k > 1024 - N:
+        return 0  # n1 is capped above n_t: no debt can be redeposited
+
+    A = int(amm.A())
+    with localcontext() as ctx:
+        ctx.prec = 60
+        L = int((Decimal(A * WAD // (A - 1)) / WAD).ln() * WAD)
+        r_min = int(((Decimal(k * L) / WAD).exp() * WAD).to_integral_value(ROUND_CEILING))
+
+    collateral_precision = 10 ** (18 - int(ERC20_MOCK_DEPLOYER.at(controller.collateral_token()).decimals()))
+    borrowed_precision = 10 ** (18 - int(ERC20_MOCK_DEPLOYER.at(controller.borrowed_token()).decimals()))
+    discount = int(controller.loan_discount()) + int(controller.extra_health(user))
+    y_eff = y_effective(collateral * collateral_precision, N, discount, A)
+    max_debt = (y_eff * int(amm.p_oracle_up(n0)) // r_min - 1) // borrowed_precision
+    # wad_ln is accurate to ~1 wei, so L * k is off by up to ~k wei (k <= 1024)
+    max_debt -= max_debt // REDEPOSIT_DEBT_MARGIN + 1
+    return max(min(max_debt, debt), 0)
 
 
 @composite
