@@ -4,7 +4,6 @@ from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
     invariant,
-    precondition,
     rule,
 )
 from hypothesis.strategies import data, integers, just, one_of, sampled_from
@@ -291,25 +290,6 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
             self.check_health_previews(borrower, previews)
         return closes
 
-    def liquidate_unhealthy_borrowers(self):
-        positions = self.controller.users_to_liquidate(0, len(self.borrowers))
-        if len(positions) == 0:
-            event("stateful:liquidate:none")
-            return
-
-        note("[HARD LIQUIDATE]")
-        event("stateful:liquidate")
-        for pos in positions:
-            note(
-                f"liquidating borrower {pos.user} with health {self.controller.health(pos.user, True)}"
-            )
-            required = self.controller.tokens_to_liquidate(pos.user, WAD)
-            if required > 0:
-                boa.deal(self.borrowed_token, boa.env.eoa, required)
-            self.liquidate_borrower(pos.user)
-
-        assert len(self.controller.users_to_liquidate(0, len(self.borrowers))) == 0
-
     # ---------------- admin actions ----------------
 
     def set_borrow_cap(self, borrow_cap: int):
@@ -503,11 +483,6 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         target(getattr(self, "max_dust", 0), label="max_dust")
         target(getattr(self, "max_preview_gap", 0), label="max_preview_gap")
         super().teardown()
-
-    @precondition(lambda self: len(self.borrowers) > 0)
-    @rule()
-    def liquidate(self):
-        self.liquidate_unhealthy_borrowers()
 
 
 TestBase = LlamalendStatefulBase.TestCase

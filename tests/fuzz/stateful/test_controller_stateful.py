@@ -19,6 +19,9 @@ from tests.fuzz.strategies import (
     min_loan_debt,
     ticks,
 )
+from tests.utils.constants import WAD
+
+partial_frac = integers(min_value=1, max_value=WAD - 1)
 
 
 class CreateLoanStateful(LlamalendStatefulBase):
@@ -38,6 +41,42 @@ class CreateLoanStateful(LlamalendStatefulBase):
         )
         event("stateful:create_loan:new")
         self.create_loan(borrower, collateral, debt, N)
+
+    # Re-decorated: an override without @rule would drop the rule
+    @rule(data=data())
+    def oracle_trend_move(self, data):
+        # Without trades, oracle moves are the only way a loan becomes unhealthy:
+        # liquidate it right away, as a liquidator would
+        super().oracle_trend_move(data)
+        self.liquidate_unhealthy_borrowers(data)
+
+    def liquidate_unhealthy_borrowers(self, data):
+        positions = self.controller.users_to_liquidate(0, len(self.borrowers))
+        if len(positions) == 0:
+            event("stateful:liquidate:none")
+            return
+
+        note("[HARD LIQUIDATE]")
+        event("stateful:liquidate")
+        partial = set()
+        for pos in positions:
+            # Full liquidation is more likely; the roll shrinks towards it
+            full = data.draw(integers(min_value=0, max_value=3), label="liquidation_roll") < 3
+            frac = WAD if full else data.draw(partial_frac, label="liquidation_frac")
+            note(
+                f"liquidating borrower {pos.user} with health "
+                f"{self.controller.health(pos.user, True)}, frac={frac}"
+            )
+            required = self.controller.tokens_to_liquidate(pos.user, frac)
+            if required > 0:
+                boa.deal(self.borrowed_token, boa.env.eoa, required)
+            if not self.liquidate_borrower(pos.user, frac):
+                partial.add(pos.user)
+            event(f"stateful:liquidate:{'full' if full else 'partial'}")
+
+        # Only a partially liquidated loan may still be unhealthy
+        remaining = {p.user for p in self.controller.users_to_liquidate(0, len(self.borrowers))}
+        assert remaining <= partial
 
 
 class CreateRepayStateful(CreateLoanStateful):
