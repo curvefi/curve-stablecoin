@@ -51,6 +51,8 @@ STATEFUL_DEPTH_PRICE_RATIO = 2 * MAX_COLLATERAL_RATIO
 ORACLE_TREND_PRICE_RATIO = 8
 # Admin share of interest stateful lend markets start with (lend markets default to 0)
 STATEFUL_ADMIN_PERCENTAGE = WAD // 10
+# Per-second rate stateful lend markets start with: 10% APR
+STATEFUL_INITIAL_RATE = WAD // 10 // (365 * 86400)
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -220,12 +222,17 @@ def lend_markets(
     market["monetary_policy"] = CONSTANT_MONETARY_POLICY_LENDING_DEPLOYER.at(
         market["controller"].monetary_policy()
     )
+    # Non-zero from the start, so loans accrue interest (and admin fees) without
+    # waiting for a rate change
+    market["monetary_policy"].set_rate(STATEFUL_INITIAL_RATE)
+    market["controller"].save_rate()
 
     note(
         "deployed lend market with "
         + f"A={_A}, fee={_fee}, loan_discount={_loan_discount}, liq_discount={_liq_discount}"
         + f"; price={_price}, seed_amount={_seed_amount}, borrow_cap={_seed_amount}"
         + f", admin_percentage={STATEFUL_ADMIN_PERCENTAGE}"
+        + f", rate={STATEFUL_INITIAL_RATE}"
     )
 
     return market

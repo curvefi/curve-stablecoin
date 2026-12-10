@@ -417,8 +417,8 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
     @rule(rate=integers(min_value=0, max_value=10**18 // (365 * 86400)))
     def change_rate(self, rate):
-        # Markets start at rate 0, so this is the only source of interest;
-        # time_forward then accrues it
+        # Markets start at 10% APR; this moves it anywhere from 0 to 100% APR,
+        # and time_forward then accrues it
         note("[CHANGE RATE]")
         self.set_rate(rate)
         self.controller.save_rate()
