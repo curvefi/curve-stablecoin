@@ -11,7 +11,7 @@ from hypothesis.strategies import data, integers, just, one_of, sampled_from
 from tests.fuzz.strategies import ORACLE_TREND_PRICE_RATIO, lend_markets
 from tests.utils import max_approve
 from tests.utils.constants import MAX_UINT256, MIN_ASSETS, WAD
-from tests.utils.deployers import ERC20_MOCK_DEPLOYER
+from tests.utils.deployers import ERC20_MOCK_DEPLOYER, LENDING_FACTORY_DEPLOYER
 
 # Oracle trend -> (percent chance of an up move, max up move bps, max down move bps)
 ORACLE_TRENDS = {
@@ -300,6 +300,44 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         assert self.monetary_policy is not None
         self.monetary_policy.set_rate(rate)
 
+    def set_admin_percentage(self, admin_percentage: int):
+        assert self.configurator is not None
+        self.configurator.set_admin_percentage(
+            self.controller, admin_percentage, sender=self.admin
+        )
+
+    def collect_fees(self) -> int:
+        pending = int(self.controller.admin_fees())
+        available = int(self.controller.available_balance())
+
+        # Fees can only be paid out of the available balance; the rest waits in the vault
+        if pending > available:
+            with boa.reverts("Available balance exceeded"):
+                self.controller.collect_fees()
+            return 0
+
+        fee_receiver = LENDING_FACTORY_DEPLOYER.at(self.controller.factory()).fee_receiver(
+            self.controller
+        )
+        receiver_before = int(self.borrowed_token.balanceOf(fee_receiver))
+        controller_before = int(self.borrowed_token.balanceOf(self.controller))
+        total_debt = int(self.controller.total_debt())
+        total_assets = int(self.vault.totalAssets())
+        collected = int(self.controller.eval("core.collected"))
+
+        amount = int(self.controller.collect_fees())
+
+        assert amount == pending
+        assert self.controller.admin_fees() == 0
+        assert self.controller.eval("core.collected") == collected + amount
+        assert self.controller.available_balance() == available - amount
+        assert self.borrowed_token.balanceOf(fee_receiver) == receiver_before + amount
+        assert self.borrowed_token.balanceOf(self.controller) == controller_before - amount
+        # Collecting only settles fees: debt and lenders' assets don't move
+        assert self.controller.total_debt() == total_debt
+        assert self.vault.totalAssets() == total_assets
+        return amount
+
     # ---------------- vault actions ----------------
 
     def lenders_allowed_to_withdraw(self):
@@ -415,6 +453,27 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
         event(f"stateful:oracle_move:{self.oracle_trend}:{direction}")
         if clamped != after:
             event("stateful:oracle_move:at_bound")
+
+    @rule(admin_percentage=integers(min_value=0, max_value=WAD))
+    def change_admin_percentage(self, admin_percentage):
+        # Markets start at 10%; the configurator settles accrued interest before switching
+        note(f"[CHANGE ADMIN PERCENTAGE] {admin_percentage}")
+        self.set_admin_percentage(admin_percentage)
+        event("stateful:admin_percentage_change")
+
+    @rule()
+    def collect_fees_rule(self):
+        note("[COLLECT FEES]")
+        pending = int(self.controller.admin_fees())
+        available = int(self.controller.available_balance())
+        amount = self.collect_fees()
+        note(f"collect fees: pending={pending}, available={available}, collected={amount}")
+        if pending > available:
+            event("stateful:collect_fees:blocked")
+        elif amount == 0:
+            event("stateful:collect_fees:zero")
+        else:
+            event("stateful:collect_fees")
 
     @rule(multiplier_bps=integers(min_value=0, max_value=20_000))
     def change_borrow_cap(self, multiplier_bps):

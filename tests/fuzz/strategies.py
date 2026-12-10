@@ -49,6 +49,8 @@ STATEFUL_DEPTH_PRICE_RATIO = 2 * MAX_COLLATERAL_RATIO
 # (a down trend reaches ~0.97**50 ~ 0.22x in a 50-step run). Loans placed after the
 # oracle has fallen sit this much lower, so the band depth covers it too.
 ORACLE_TREND_PRICE_RATIO = 8
+# Admin share of interest stateful lend markets start with (lend markets default to 0)
+STATEFUL_ADMIN_PERCENTAGE = WAD // 10
 
 
 As = integers(min_value=MIN_A, max_value=MAX_A)
@@ -210,6 +212,10 @@ def lend_markets(
     proto.configurator.set_borrow_cap(
         market["controller"], _seed_amount, sender=proto.admin
     )
+    # Lend markets start at 0; 10% so admin fees accrue from the start
+    proto.configurator.set_admin_percentage(
+        market["controller"], STATEFUL_ADMIN_PERCENTAGE, sender=proto.admin
+    )
     market["configurator"] = proto.configurator
     market["monetary_policy"] = CONSTANT_MONETARY_POLICY_LENDING_DEPLOYER.at(
         market["controller"].monetary_policy()
@@ -219,6 +225,7 @@ def lend_markets(
         "deployed lend market with "
         + f"A={_A}, fee={_fee}, loan_discount={_loan_discount}, liq_discount={_liq_discount}"
         + f"; price={_price}, seed_amount={_seed_amount}, borrow_cap={_seed_amount}"
+        + f", admin_percentage={STATEFUL_ADMIN_PERCENTAGE}"
     )
 
     return market
