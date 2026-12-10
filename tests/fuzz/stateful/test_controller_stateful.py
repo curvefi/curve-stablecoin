@@ -12,8 +12,10 @@ from hypothesis.strategies import (
 from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
 from tests.fuzz.strategies import (
     MAX_COLLATERAL_RATIO,
+    REDEPOSIT_DEBT_MARGIN,
     loan_amounts_for_create,
     loan_increments_for_borrow_more,
+    max_redeposit_debt,
     min_loan_debt,
     ticks,
 )
@@ -48,10 +50,21 @@ class CreateRepayStateful(CreateLoanStateful):
         debt = int(self.controller.debt(borrower))
         assume(debt > 0)
         # A partial repay leaves at least min_loan_debt; full repay is explicit,
-        # since integers(1, debt) almost never hits debt exactly
+        # since integers(1, debt) almost never hits debt exactly. If the oracle is
+        # inside the loan's bands, the redeposit must start below it, which caps
+        # the remaining debt at max_redeposit_debt
+        max_debt = max_redeposit_debt(self.controller, self.amm, borrower)
+        if max_debt < debt:
+            event("stateful:repay:oracle_inside_bands")
+            self.check_max_redeposit_debt(borrower, max_debt)
+        min_partial = debt - max_debt if max_debt < debt else 1
         max_partial = debt - min_loan_debt(self.controller)
-        if max_partial >= 1:
-            amounts = one_of(just(debt), integers(min_value=1, max_value=max_partial))
+        if max_partial >= min_partial:
+            amounts = one_of(
+                just(debt),
+                just(min_partial),
+                integers(min_value=min_partial, max_value=max_partial),
+            )
         else:
             amounts = just(debt)
         repay_amount = data.draw(amounts, label="repay_amount")
@@ -65,6 +78,20 @@ class CreateRepayStateful(CreateLoanStateful):
         note(
             f"repay: borrower={borrower}, debt_before={debt}, repay_amount={repay_amount}"
         )
+
+    def check_max_redeposit_debt(self, borrower: str, max_debt: int):
+        # The closed form must match Controller._calculate_debt_n1 within its safety
+        # margin: max_debt fits below the oracle, twice the margin more does not
+        collateral, _x, _debt, N = self.controller.user_state(borrower)
+        if max_debt > 0:
+            self.controller.calculate_debt_n1(collateral, max_debt, N, borrower)
+        with boa.reverts("Debt too high"):
+            self.controller.calculate_debt_n1(
+                collateral,
+                max_debt + 2 * (max_debt // REDEPOSIT_DEBT_MARGIN + 1),
+                N,
+                borrower,
+            )
 
 
 class CreateLoanAgainStateful(CreateRepayStateful):
@@ -125,9 +152,15 @@ class AddCollateralStateful(BorrowMoreStateful):
             event("stateful:add_collateral:at_cap")
             return
 
+        # If the oracle is inside the loan's bands, the redeposit needs at least
+        # min_collateral (conservative) for the loan to start below it
+        min_add = max(min_coll - collateral, 1)
+        if min_add > 1:
+            event("stateful:add_collateral:oracle_inside_bands")
+
         # Adding exactly up to the cap is explicit, since integers() rarely hits the max
         d_collateral = data.draw(
-            one_of(just(max_add), integers(min_value=1, max_value=max_add)),
+            one_of(just(max_add), integers(min_value=min_add, max_value=max_add)),
             label="add_collateral_amount",
         )
 
