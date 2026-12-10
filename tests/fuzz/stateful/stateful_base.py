@@ -361,12 +361,17 @@ class LlamalendStatefulBase(RuleBasedStateMachine):
 
     # ---------------- rules ----------------
 
-    @rule()
-    def time_forward(self):
+    # From 1 s up to a year: at the max rate (100% APR) long steps accrue enough
+    # interest to move health, short ones test rounding of a barely moved rate_mul
+    @rule(seconds=integers(min_value=1, max_value=365 * 86400))
+    def time_forward(self, seconds):
+        note(f"[TIME FORWARD] {seconds} s")
         event("stateful:time_forward")
+        if seconds > 30 * 86400:
+            event("stateful:time_forward:over_30_days")
         before = {u: self.controller.debt(u) for u in self.borrowers}
 
-        boa.env.time_travel(3600)
+        boa.env.time_travel(seconds)
         self.controller.save_rate()
 
         for u, d0 in before.items():
