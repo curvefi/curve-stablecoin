@@ -34,7 +34,8 @@
     To retire a keeper, ban provide first and keep the debt ceiling: update() and withdraw_profit()
     then unwind debt and pay out profit by themselves, and the ceiling cut afterwards reserves
     all idle crvUSD for the rug. Cutting the ceiling first reserves every withdrawn crvUSD, so
-    the profit stays in LP until offload_lp().
+    the profit stays in LP until offload_lp(). After offload_lp() remove the keeper from the
+    regulator: the hole stays in debt() and would keep counting in the regulator's total debt.
     Factory can always pull idle crvUSD back by cutting the debt ceiling; with the ceiling at 0 the
     keeper can only withdraw, and owner can move all LP tokens out via offload_lp() to unwind them
     elsewhere (e.g. paired coin depeg); the hole stays in debt and is tracked by the factory as
@@ -45,6 +46,8 @@
     at the pool virtual price, so a rate that can be inflated within one transaction would let
     withdraw_profit() pay crvUSD the LP does not back. Regulator is trusted and set by owner,
     and so is its aggregator, which prices the paired coin discount.
+    The virtual price can fall when the rate of the paired coin falls or when A is ramped down
+    on an imbalanced pool: debt is then backed by less LP value until profit covers the gap.
     Caller reward is paid in LP tokens valued at the pool virtual price.
     Ownership is two-step (snekmate ownable_2step); renounce_ownership is not exported.
 @custom:version 3.0.0
@@ -109,11 +112,12 @@ interface CurvePoolNG:
 interface Factory:  # ControllerFactory
     def debt_ceiling(_of: address) -> uint256: view
     def debt_ceiling_residual(_of: address) -> uint256: view
+    def stablecoin() -> address: view
     def rug_debt_ceiling(_to: address): nonpayable
 
 
 interface ERC20:
-    def approve(_spender: address, _amount: uint256): nonpayable
+    def approve(_spender: address, _amount: uint256) -> bool: nonpayable
     def transfer(_to: address, _value: uint256) -> bool: nonpayable
     def balanceOf(_owner: address) -> uint256: view
     def decimals() -> uint256: view
@@ -129,6 +133,11 @@ event Withdraw:
 
 event Profit:
     amount: uint256
+
+
+event UpdateProfit:
+    profit: uint256  # of the provide / withdraw, in crvUSD
+    caller_profit: uint256  # beneficiary's share of it, paid in LP tokens
 
 
 event SetNewActionDelay:
@@ -247,17 +256,21 @@ def __init__(
     POOL = _pool
     FACTORY = _factory
     pegged: ERC20 = ERC20(staticcall _regulator.stablecoin())
+    assert staticcall _factory.stablecoin() == pegged.address  # dev: factory mints another coin
     PEGGED = pegged
-    extcall pegged.approve(_pool.address, max_value(uint256))
+    assert extcall pegged.approve(_pool.address, max_value(uint256), default_return_value=True)
     # Allow factory to rug debt ceiling
-    extcall pegged.approve(_factory.address, max_value(uint256))
+    assert extcall pegged.approve(_factory.address, max_value(uint256), default_return_value=True)
 
     coins: ERC20[2] = [ERC20(staticcall _pool.coins(0)), ERC20(staticcall _pool.coins(1))]
     assert pegged in coins  # dev: pegged not in pool
     I = 0 if coins[0] == pegged else 1
     IS_INVERSE = I == 0
     PAIRED = coins[1 - I]
-    extcall PAIRED.approve(_pool.address, max_value(uint256))  # for donations
+    # for donations
+    assert extcall PAIRED.approve(_pool.address, max_value(uint256), default_return_value=True)
+    # crvUSD amounts are compared with pool value at par
+    assert staticcall pegged.decimals() == 18  # dev: pegged rate is not 1
     RATES = [
         10**(36 - staticcall coins[0].decimals()),
         10**(36 - staticcall coins[1].decimals()),
@@ -269,7 +282,17 @@ def __init__(
         revert_on_failure=False,
     )
     if IS_NG:
-        assert len(staticcall _pool.stored_rates()) == 2  # dev: not a 2-coin pool
+        rates: DynArray[uint256, MAX_COINS] = staticcall _pool.stored_rates()
+        assert len(rates) == 2  # dev: not a 2-coin pool
+        assert rates[I] == PRECISION  # dev: pegged rate is not 1
+    else:
+        assert staticcall CurvePoolOld(_pool.address).price_oracle() > 0  # dev: no price oracle
+        assert not raw_call(
+            _pool.address,
+            abi_encode(convert(2, uint256), method_id=method_id("coins(uint256)")),
+            revert_on_failure=False,
+            is_static_call=True,
+        )  # dev: not a 2-coin pool
 
     ownable.__init__()
     ownable_2step.__init__()
@@ -312,6 +335,15 @@ def pegged() -> address:
     @return Address of stablecoin being pegged
     """
     return PEGGED.address
+
+
+@external
+@view
+def paired() -> address:
+    """
+    @return Address of the second coin of the pool
+    """
+    return PAIRED.address
 
 
 @external
@@ -400,9 +432,12 @@ def calc_profit() -> uint256:
 @view
 def _rolling_delta() -> int256:
     """
-    @notice crvUSD provided minus withdrawn over the last delta_window seconds
-    @dev The whole sum is forgotten linearly since last_change, so each action restarts the
-        clock for everything recorded before: the error is bounded by one action
+    @notice crvUSD provided minus withdrawn, forgotten linearly over delta_window since the
+        last action
+    @dev Each action restarts the clock for the whole remaining sum, so with frequent actions
+        the sum decays exponentially with a time constant of about delta_window and an amount
+        can be remembered for longer than one window. A full limit used at once frees up
+        linearly, so up to twice the limit can be provided within a single window
     """
     window: uint256 = self.delta_window
     elapsed: uint256 = block.timestamp - self.last_change
@@ -520,12 +555,11 @@ def _calc_token_amount(_amounts: uint256[2], _is_deposit: bool) -> uint256:
 
 
 @internal
-def _add_liquidity(_amounts: uint256[2], _min_mint_amount: uint256) -> uint256:
+def _add_liquidity(_amounts: uint256[2]):
     if IS_NG:
-        return extcall CurvePoolNG(POOL.address).add_liquidity(
-            [_amounts[0], _amounts[1]], _min_mint_amount
-        )
-    return extcall CurvePoolOld(POOL.address).add_liquidity(_amounts, _min_mint_amount)
+        extcall CurvePoolNG(POOL.address).add_liquidity([_amounts[0], _amounts[1]], 0)
+    else:
+        extcall CurvePoolOld(POOL.address).add_liquidity(_amounts, 0)
 
 
 @internal
@@ -605,7 +639,12 @@ def _calc_caller_profit(_amount: uint256, _deficit: bool) -> uint256:
 def estimate_caller_profit() -> uint256:
     """
     @notice Estimate profit from calling update()
-    @dev This method is not precise: the virtual price changes between the estimate and the call
+    @dev Not precise: values the moved LP at the virtual price before the action, while
+        update() measures all LP held at the virtual price after it (fees of the keeper's own
+        action raise it), ignores the pool rounding of burned LP and reads the paired coin
+        discount before the action. So the estimate is usually lower and can return 0 for an
+        update that passes near the threshold. For NG pools calc_token_amount() rounds A down
+        during a ramp and the estimate can exceed what update() earns
     @return Expected amount of profit in crvUSD going to beneficiary
     """
     if self.last_change + self.action_delay > block.timestamp:
@@ -628,7 +667,7 @@ def _provide(_amount: uint256) -> uint256:
 
     amounts: uint256[2] = empty(uint256[2])
     amounts[I] = _amount
-    self._add_liquidity(amounts, 0)
+    self._add_liquidity(amounts)
 
     self._record_delta(_amount, True)
     self.debt += _amount
@@ -693,6 +732,7 @@ def update(_beneficiary: address = msg.sender) -> uint256:
         lp_amount: uint256 = caller_profit * PRECISION // virtual_price
         assert extcall POOL.transfer(_beneficiary, lp_amount)
 
+    log UpdateProfit(profit=profit, caller_profit=caller_profit)
     return caller_profit
 
 
