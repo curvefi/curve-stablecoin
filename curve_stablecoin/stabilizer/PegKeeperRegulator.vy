@@ -115,10 +115,13 @@ def __init__(
     assert _fee_receiver != empty(address)  # dev: bad fee receiver
     assert _admin != empty(address)  # dev: bad admin
     assert _emergency_admin != empty(address)  # dev: bad emergency admin
+    assert staticcall _agg.price() > 0  # dev: bad aggregator
 
     STABLECOIN = _stablecoin
     self.aggregator = _agg
+    log SetAggregator(aggregator=_agg.address)
     self.fee_receiver = _fee_receiver
+    log SetFeeReceiver(fee_receiver=_fee_receiver)
     self.admin = _admin
     self.emergency_admin = _emergency_admin
     log SetAdmin(admin=_admin)
@@ -126,7 +129,7 @@ def __init__(
 
     self.debt_delta_share = ONE // 10  # 10%
     self.ceiling_delta_share = ONE // 20  # 5%
-    log DeltaShares(debt_share=self.debt_delta_share, ceiling_share=self.ceiling_delta_share)
+    log DeltaShares(debt_share=ONE // 10, ceiling_share=ONE // 20)
 
 
 @external
@@ -145,9 +148,9 @@ def provide_allowed(_pk: address = msg.sender) -> uint256:
     @notice Allow PegKeeper to provide stablecoin into the pool
     @dev Can return more amount than available
     @custom:dev Checks
-        1) stablecoin price is above 1
+        1) stablecoin price is at or above 1
         2) Peg Keeper is registered
-        3) paired coin price from the optional coin oracle is above its min price
+        3) paired coin price from the optional coin oracle is at or above its min price
         4) provided in the keeper's delta window is below its limit: the larger of
            debt_delta_share of the total debt of all keepers and ceiling_delta_share of the
            keeper's debt ceiling (debt + undrawn), minus rolling_delta()
@@ -183,7 +186,7 @@ def withdraw_allowed(_pk: address = msg.sender) -> uint256:
     @notice Allow Peg Keeper to withdraw stablecoin from the pool
     @dev Can return more amount than available
     @custom:dev Checks
-        1) stablecoin price is below 1
+        1) stablecoin price is at or below 1
         2) Peg Keeper is registered
     @return Amount of stablecoin allowed to withdraw
     """
@@ -236,6 +239,7 @@ def remove_peg_keepers(_peg_keepers: DynArray[PegKeeper, MAX_LEN]):
         peg_keepers.pop()
         self.peg_keeper_i[pk] = empty(uint256)
         self.coin_oracle[pk] = empty(CoinOracle)
+        log SetCoinOracle(peg_keeper=pk, oracle=empty(address), min_price=0)
         log RemovePegKeeper(peg_keeper=pk)
 
     self.peg_keepers = peg_keepers
@@ -246,12 +250,18 @@ def set_coin_oracle(_pk: PegKeeper, _oracle: PriceOracle, _min_price: uint256):
     """
     @notice Block provide while the paired coin trades below _min_price. Empty oracle disables the check
     @param _pk Peg Keeper registered in this regulator
+    @dev For a paired coin the pool values with a conversion rate (ERC4626 share, rate oracle)
+        the oracle must report the market price of the coin divided by that rate, i.e. USD per
+        unit of the underlying, so both a drop of the underlying and a discount of the share
+        itself are caught
     @param _oracle Price oracle of the paired coin, 1e18 = 1.0
     @param _min_price Min price of the paired coin to allow provide, 1e18 = 1.0
     """
     assert msg.sender == self.admin
     assert self.peg_keeper_i[_pk] != 0  # dev: pool not found
     assert _min_price <= ONE  # dev: bad min price
+    if _oracle.address != empty(address):
+        assert staticcall _oracle.price() > 0  # dev: bad oracle
     self.coin_oracle[_pk] = CoinOracle(oracle=_oracle, min_price=_min_price)
     log SetCoinOracle(peg_keeper=_pk, oracle=_oracle.address, min_price=_min_price)
 
@@ -282,6 +292,7 @@ def set_aggregator(_agg: Aggregator):
     @notice Set new crvUSD price aggregator
     """
     assert msg.sender == self.admin
+    assert staticcall _agg.price() > 0  # dev: bad aggregator
     self.aggregator = _agg
     log SetAggregator(aggregator=_agg.address)
 
