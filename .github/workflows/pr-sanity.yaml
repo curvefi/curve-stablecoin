@@ -24,10 +24,7 @@ jobs:
           resp=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=opencode-github-action")
           token=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
-          printf '%s' "$token" | python3 -c 'import base64,json,sys
-p=sys.stdin.read().split(".")[1]
-p+="="*(-len(p)%4)
-print(json.dumps(json.loads(base64.urlsafe_b64decode(p)), indent=1))'
+          echo "$token" | cut -d. -f2 | python3 -c 'import base64,json,sys; s=sys.stdin.read().strip(); s+="="*(-len(s)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(s)), indent=1))'
           code=$(curl -sS -o /tmp/exchange.json -w '%{http_code}' -X POST \
             https://api.opencode.ai/exchange_github_app_token \
             -H "Authorization: Bearer $token")
