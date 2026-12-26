@@ -1,31 +1,39 @@
-from fractions import Fraction
-from typing import Callable, NamedTuple
+import math
+from typing import Callable
 
 import boa
 import pytest
 
 from tests.utils import max_approve
 from tests.utils.constants import WAD
-from tests.utils.deployers import SHRINK_ZAP_DEPLOYER
+from tests.utils.deployers import SHRINK_ZAP_DEPLOYER, SHRINK_ZAP_MARKET_DEPLOYER
 
-N_BANDS = 10
 HOUR = 3600
-RATE = WAD // (
-    365 * 86400
-)  # debt grows 100% a year, so health falls about 0.28pp a day
+RATE = WAD // (365 * 86400)  # debt grows 100% a year
+DEFAULT_HEALTH_BANDS = 25 * WAD // 10
+
+REFUSALS = ("No coins to repay", "Can't shrink", "Debt too high")
 
 
-class Measure(NamedTuple):
-    """A position as the zap sees it, in exact shares of the debt."""
-
-    fresh: Fraction  # health right after the controller places a position
-    loss: Fraction  # health lost against it
-    budget: Fraction  # loss up to which the controller still accepts a shrink
+def answer(call, *args):
+    """The answer of a view, or the controller's reason for refusing a shrink."""
+    try:
+        return call(*args)
+    except boa.BoaError as error:
+        reason = error.stack_trace.last_frame.pretty_vm_reason
+        if reason not in REFUSALS:
+            raise
+        return reason
 
 
 @pytest.fixture(scope="module")
 def shrink_zap():
     return SHRINK_ZAP_DEPLOYER.deploy()
+
+
+@pytest.fixture(scope="module")
+def stub_market():
+    return SHRINK_ZAP_MARKET_DEPLOYER.deploy()
 
 
 @pytest.fixture(scope="module")
@@ -39,66 +47,58 @@ def keeper():
 
 
 @pytest.fixture
-def loan(controller, collateral_token, monetary_policy, admin, borrower, shrink_zap):
-    """The borrower's loan at the highest debt, accruing interest, with the zap approved."""
-    monetary_policy.set_rate(RATE, sender=admin)
+def n_bands(request) -> int:
+    return getattr(request, "param", 10)
+
+
+@pytest.fixture
+def loan(controller, collateral_token, borrower, shrink_zap, n_bands):
+    """The borrower's loan at the highest debt, with the zap approved."""
     collateral = 1000 * 10 ** collateral_token.decimals()
     boa.deal(collateral_token, borrower, collateral)
     with boa.env.prank(borrower):
         max_approve(collateral_token, controller)
         controller.create_loan(
-            collateral, controller.max_borrowable(collateral, N_BANDS), N_BANDS
+            collateral, controller.max_borrowable(collateral, n_bands), n_bands
         )
         controller.approve(shrink_zap, True)
 
 
 @pytest.fixture
-def convert_bands(
-    amm, collateral_token, borrowed_token, borrower, loan
-) -> Callable[[float], None]:
-    """Soft-liquidate the borrower: a trader buys the collateral of the top `bands` bands."""
+def walk(
+    amm, price_oracle, admin, borrowed_token, collateral_token, loan
+) -> Callable[[float, float], None]:
+    """Move the oracle to `depth` bands below its first price in steps of `step` bands,
+    with an arbitrage trade after each step. Larger steps cost the position more health."""
+    trader = boa.env.generate_address("arbitrageur")
+    for token in (borrowed_token, collateral_token):
+        max_approve(token, amm, sender=trader)
+    p0 = price_oracle.price()
+    band = (amm.A() - 1) / amm.A()
 
-    def fn(bands: float):
-        trader = boa.env.generate_address("trader")
-        top = amm.read_user_tick_numbers(borrower)[0]
-        whole = int(bands)
-        amount_out = sum(amm.bands_y(top + i) for i in range(whole))
-        amount_out += int(amm.bands_y(top + whole) * (bands - whole))
-        amount_out //= 10 ** (18 - collateral_token.decimals())
-        amount_in = amm.get_dx(0, 1, amount_out)
-        boa.deal(borrowed_token, trader, amount_in)
-        with boa.env.prank(trader):
-            max_approve(borrowed_token, amm)
-            amm.exchange_dy(0, 1, amount_out, amount_in)
-
-    return fn
-
-
-@pytest.fixture
-def measure(controller, borrower) -> Callable[[], Measure]:
-    def fn() -> Measure:
-        _, borrowed, debt, _ = controller.user_state(borrower)
-        discount = Fraction(
-            controller.loan_discount() + controller.extra_health(borrower), WAD
-        )
-        fresh = (1 - Fraction(controller.liquidation_discount(), WAD)) / (
-            1 - discount
-        ) - 1
-        return Measure(
-            fresh=fresh,
-            loss=fresh - Fraction(controller.health(borrower), WAD),
-            budget=(1 + fresh) * discount * borrowed / debt,
-        )
+    def fn(depth: float, step: float):
+        start = math.log(price_oracle.price() / p0) / math.log(band)
+        count = max(1, round(abs(depth - start) / step))
+        for i in range(1, count + 1):
+            price_oracle.set_price(
+                int(p0 * band ** (start + (depth - start) * i / count)), sender=admin
+            )
+            boa.env.time_travel(600)
+            amount, pump = amm.get_amount_for_price(amm.price_oracle())
+            if amount:
+                boa.deal(borrowed_token if pump else collateral_token, trader, amount)
+                amm.exchange(int(not pump), int(pump), amount, 0, sender=trader)
 
     return fn
 
 
 @pytest.fixture
-def lose_health(measure) -> Callable[[float], None]:
-    """Let interest accrue until the loss reaches the given share of fresh health."""
+def accrue_interest(monetary_policy, controller, admin) -> Callable[[], None]:
+    """Let the debt grow for 6 hours at 100% a year."""
+    monetary_policy.set_rate(RATE, sender=admin)
+    controller.save_rate(sender=admin)
 
-    def fn(share_of_fresh: float):
-        while measure().loss < share_of_fresh * measure().fresh:
-            boa.env.time_travel(HOUR)
+    def fn():
+        boa.env.time_travel(6 * HOUR)
 
     return fn
