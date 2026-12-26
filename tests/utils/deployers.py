@@ -281,6 +281,10 @@ ZAP_BATCHER_DEPLOYER = boa.load_partial(
     TESTING_CONTRACT_PATH / "zaps" / "ZapBatcher.vy",
     compiler_args=compiler_args_default,
 )
+SHRINK_ZAP_MARKET_DEPLOYER = boa.load_partial(
+    TESTING_CONTRACT_PATH / "zaps" / "ShrinkZapMarket.vy",
+    compiler_args=compiler_args_default,
+)
 
 DUMMY_FLASH_BORROWER_DEPLOYER = boa.load_partial(
     TESTING_CONTRACT_PATH / "DummyFlashBorrower.vy", compiler_args=compiler_args_default
