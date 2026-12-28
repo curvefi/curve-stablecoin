@@ -1,301 +1,268 @@
-from decimal import Decimal
-from hypothesis import event, note, assume
+import boa
+from hypothesis import assume, event, note
+from hypothesis.stateful import precondition, rule
 from hypothesis.strategies import (
-    composite,
-    integers,
-    decimals,
-    SearchStrategy,
     data,
+    integers,
+    just,
+    one_of,
     sampled_from,
 )
-from hypothesis.stateful import (
-    RuleBasedStateMachine,
-    initialize,
-    rule,
-    precondition,
-    invariant,
+
+from tests.fuzz.stateful.stateful_base import LlamalendStatefulBase
+from tests.fuzz.strategies import (
+    MAX_COLLATERAL_RATIO,
+    REDEPOSIT_DEBT_MARGIN,
+    loan_amounts_for_create,
+    loan_increments_for_borrow_more,
+    max_redeposit_debt,
+    min_loan_debt,
+    ticks,
 )
+from tests.utils.constants import MAX_UINT256, WAD
 
-import boa
-
-from tests.fuzz.strategies import mint_markets, ticks
-from tests.utils.deployers import AMM_DEPLOYER, ERC20_MOCK_DEPLOYER, STABLECOIN_DEPLOYER
-from tests.utils.constants import (
-    MAX_UINT256,
-    WAD,
-)
+partial_frac = integers(min_value=1, max_value=WAD - 1)
 
 
-def token_amounts(
-    decimal_places: int, min_value: int = 0, max_value: int = None
-) -> SearchStrategy[int]:
-    decs = decimals(
-        min_value=min_value,
-        max_value=max_value,
-        allow_nan=False,
-        allow_infinity=False,
-        places=decimal_places,
-    )
-
-    def strip_point_to_int(d: Decimal) -> int:
-        t = d.as_tuple()  # (sign, digits, exponent)
-        # Join all significant digits; if exponent > 0, append that many zeros.
-        # If exponent <= 0, we just drop the point (no padding).
-        digits = "".join(map(str, t.digits)) or "0"
-        zeros = "0" * max(t.exponent, 0)
-        return int(digits + zeros)
-
-    return decs.map(strip_point_to_int)
-
-
-@composite
-def loan_amounts_for_create(draw, controller, N: int) -> tuple[int, int]:
-    """
-    Draw a (collateral, debt) pair valid for Controller.create_loan given N.
-
-    - collateral is drawn using `token_amounts` based on the collateral token's decimals.
-    - debt is drawn in [1, max_borrowable(collateral, N)] so `_calculate_debt_n1` won't revert.
-    """
-    collateral_token = ERC20_MOCK_DEPLOYER.at(controller.collateral_token())
-    token_decs = collateral_token.decimals()
-
-    # Draw collateral with bounded range to reduce extreme ratios
-    collateral = draw(token_amounts(token_decs, min_value=1, max_value=1_000_000))
-
-    # Compute an upper bound for debt using both the on-chain view and LTV
-    view_cap = controller.max_borrowable(collateral, N)
-
-    # LTV-based cap: debt <= collateral_value * (1 - loan_discount)
-    loan_discount = controller.loan_discount()
-    ltv = max(WAD - loan_discount, 0)
-
-    # Precision scale factors from token decimals
-    borrowed_token = ERC20_MOCK_DEPLOYER.at(controller.borrowed_token())
-    borrowed_decs = borrowed_token.decimals()
-    col_prec = 10 ** (18 - int(token_decs))
-    bor_prec = 10 ** (18 - int(borrowed_decs))
-
-    # Price at 1e18 from AMM
-    price = AMM_DEPLOYER.at(controller.amm()).price_oracle()
-
-    collateral_value_18 = (collateral * col_prec * price) // WAD
-    ltv_cap_18 = (collateral_value_18 * ltv) // WAD
-    ltv_cap = ltv_cap_18 // bor_prec
-
-    max_debt = min(view_cap, ltv_cap)
-
-    # Skip zero-cap cases
-    assume(max_debt > 0)
-
-    # Draw debt within [max(view_cap/32, 1), view_cap] to avoid tiny-debt cases
-    # that push n1 beyond exponent safety bounds in AMM.p_oracle_up
-    min_debt = max(1, max_debt // 32)
-    debt = draw(integers(min_value=min_debt, max_value=max_debt))
-    return collateral, debt
-
-
-@composite
-def loan_increments_for_borrow_more(
-    draw,
-    controller,
-    user: str,
-    N: int,
-) -> tuple[int, int]:
-    """
-    Draw (d_collateral, d_debt) increments for a safe borrow_more call.
-
-    - d_collateral: decimals-aware collateral increment with bounded range.
-    - d_debt: drawn within a safe fraction of the available headroom derived from
-      controller.max_borrowable(collateral0 + d_collateral, N, debt0, user).
-    """
-    collateral_token = ERC20_MOCK_DEPLOYER.at(controller.collateral_token())
-    token_decs = collateral_token.decimals()
-
-    # Reasonable collateral increment to avoid extreme ratios
-    d_collateral = draw(token_amounts(token_decs, min_value=1, max_value=1_000_000))
-
-    # Compute available headroom and draw delta debt safely within it
-    delta_cap = controller.max_borrowable(d_collateral, N, user)
-    assume(delta_cap > 0)
-    min_delta = max(1, delta_cap // 32)
-    d_debt = draw(integers(min_value=min_delta, max_value=delta_cap))
-
-    return d_collateral, d_debt
-
-
-# ---------------- mint market via Protocol ----------------
-
-
-# ------------ controller interaction params -------------
-
-
-class ControllerStateful(RuleBasedStateMachine):
-    @initialize(market=mint_markets())
-    def _initialize(self, market):
-        # Unpack market artifacts
-        self.controller = market["controller"]
-        self.amm = market["amm"]
-        self.users = []
-        self.collateral_token = ERC20_MOCK_DEPLOYER.at(
-            self.controller.collateral_token()
-        )
-        self.borrowed_token = STABLECOIN_DEPLOYER.at(self.controller.borrowed_token())
-        self.borrowed_token.approve(self.controller.address, MAX_UINT256)
-
+class CreateLoanStateful(LlamalendStatefulBase):
     @rule(N=ticks, data=data())
     def create_loan_rule(self, N, data):
         note("[CREATE LOAN]")
-        # New user per invocation
-        user_label = f"user_{len(self.users)}"
-        user = boa.env.generate_address(user_label)
+        borrower_label, borrower = self.new_borrower("borrower")
 
-        # Draw a valid (collateral, debt) pair for this controller and N
         collateral, debt = data.draw(
             loan_amounts_for_create(self.controller, N),
-            label=f"loan_amounts_for_create({user_label})",
+            label=f"loan_amounts_for_create({borrower_label})",
         )
 
-        # Deal collateral on site and approve controller
         note(
-            f"creating loan: N={N}, user={user_label}, collateral={collateral}, debt={debt}, "
+            f"creating loan: N={N}, borrower={borrower_label}, collateral={collateral}, debt={debt}, "
             f"collat_decs={self.collateral_token.decimals()}, loan_discount={self.controller.loan_discount()}"
         )
-        boa.deal(self.collateral_token, user, collateral)
-        with boa.env.prank(user):
-            self.collateral_token.approve(self.controller.address, MAX_UINT256)
-            self.controller.create_loan(collateral, debt, N)
+        event("stateful:create_loan:new")
+        self.create_loan(borrower, collateral, debt, N)
 
-        self.users.append(user)
+    # Oracle moves and interest make loans unhealthy; a liquidator steps in at
+    # some later point, so actions on unhealthy loans also run in between
+    @precondition(
+        lambda self: len(self.controller.users_to_liquidate(0, len(self.borrowers))) > 0
+    )
+    @rule(data=data())
+    def liquidate_rule(self, data):
+        positions = self.controller.users_to_liquidate(0, len(self.borrowers))
+        note("[HARD LIQUIDATE]")
+        event("stateful:liquidate")
+        partial = set()
+        for pos in positions:
+            # Full liquidation is more likely; the roll shrinks towards it
+            full = data.draw(integers(min_value=0, max_value=3), label="liquidation_roll") < 3
+            frac = WAD if full else data.draw(partial_frac, label="liquidation_frac")
+            note(
+                f"liquidating borrower {pos.user} with health "
+                f"{self.controller.health(pos.user, True)}, frac={frac}"
+            )
+            required = self.controller.tokens_to_liquidate(pos.user, frac)
+            if required > 0:
+                boa.deal(self.borrowed_token, boa.env.eoa, required)
+            if not self.liquidate_borrower(pos.user, frac):
+                partial.add(pos.user)
+            event(f"stateful:liquidate:{'full' if full else 'partial'}")
 
-    @invariant()
-    def time_passes(self):
-        # Snapshot current debts for tracked users
-        before = {u: self.controller.debt(u) for u in self.users}
+        # Only a partially liquidated loan may still be unhealthy
+        remaining = {p.user for p in self.controller.users_to_liquidate(0, len(self.borrowers))}
+        assert remaining <= partial
 
-        # Advance time and update AMM rate based on monetary policy
-        dt = 3600  # one hour
-        boa.env.time_travel(dt)
-        self.controller.save_rate()
 
-        # Debts should not decrease with time
-        for u, d0 in before.items():
-            d1 = self.controller.debt(u)
-            assert d1 >= d0
-
-    @precondition(lambda self: len(self.users) > 0)
+class CreateRepayStateful(CreateLoanStateful):
+    @precondition(lambda self: len(self.borrowers) > 0)
     @rule(data=data())
     def repay_rule(self, data):
         note("[REPAY]")
-        # Pick a random tracked user (open position invariant ensures this is valid)
-        user = data.draw(sampled_from(self.users), label="repay_user")
+        borrower = data.draw(sampled_from(self.borrowers), label="repay_borrower")
 
-        # Current debt and repay amount in [1, debt]
-        debt = self.controller.debt(user)
+        debt = int(self.controller.debt(borrower))
         assume(debt > 0)
-        repay_amount = data.draw(
-            integers(min_value=1, max_value=debt), label="repay_amount"
+        # A partial repay leaves at least min_loan_debt; full repay is explicit,
+        # since integers(1, debt) almost never hits debt exactly. If the oracle is
+        # inside the loan's bands, the redeposit must start below it, which caps
+        # the remaining debt at max_redeposit_debt
+        max_debt = max_redeposit_debt(self.controller, self.amm, borrower)
+        if max_debt < debt:
+            event("stateful:repay:oracle_inside_bands")
+            self.check_max_redeposit_debt(borrower, max_debt)
+        min_partial = debt - max_debt if max_debt < debt else 1
+        max_partial = debt - min_loan_debt(self.controller)
+        if max_partial >= min_partial:
+            amounts = one_of(
+                just(debt),
+                just(min_partial),
+                integers(min_value=min_partial, max_value=max_partial),
+            )
+        else:
+            amounts = just(debt)
+        repay_amount = data.draw(amounts, label="repay_amount")
+
+        self.repay(borrower, repay_amount)
+        event("stateful:repay")
+        if repay_amount == debt:
+            event("stateful:repay:full")
+        else:
+            event("stateful:repay:partial")
+        note(
+            f"repay: borrower={borrower}, debt_before={debt}, repay_amount={repay_amount}"
         )
 
-        # Ensure user has enough borrowed tokens and allowance
-        borrowed = STABLECOIN_DEPLOYER.at(self.controller.borrowed_token())
-        boa.deal(borrowed, user, repay_amount)
-        with boa.env.prank(user):
-            borrowed.approve(self.controller.address, MAX_UINT256)
-            self.controller.repay(repay_amount)
+    def check_max_redeposit_debt(self, borrower: str, max_debt: int):
+        # The closed form must match Controller._calculate_debt_n1 within its safety
+        # margin: max_debt fits below the oracle, twice the margin more does not
+        collateral, _x, _debt, N = self.controller.user_state(borrower)
+        if max_debt > 0:
+            self.controller.calculate_debt_n1(collateral, max_debt, N, borrower)
+        with boa.reverts("Debt too high"):
+            self.controller.calculate_debt_n1(
+                collateral,
+                max_debt + 2 * (max_debt // REDEPOSIT_DEBT_MARGIN + 1),
+                N,
+                borrower,
+            )
 
-        # If fully repaid, remove from tracking list
-        if not self.controller.loan_exists(user):
-            self.users.remove(user)
 
-        note(f"repay: user={user}, debt_before={debt}, repay_amount={repay_amount}")
+class CreateLoanAgainStateful(CreateRepayStateful):
+    @precondition(lambda self: len(self.returning_borrowers()) > 0)
+    @rule(N=ticks, data=data())
+    def create_loan_again_rule(self, N, data):
+        note("[CREATE LOAN AGAIN]")
+        borrower = data.draw(
+            sampled_from(self.returning_borrowers()), label="returning_borrower"
+        )
 
-    @precondition(lambda self: len(self.users) > 0)
+        collateral, debt = data.draw(
+            loan_amounts_for_create(self.controller, N),
+            label=f"loan_amounts_for_create(returning:{borrower})",
+        )
+
+        note(
+            f"creating loan again: N={N}, borrower={borrower}, collateral={collateral}, debt={debt}, "
+            f"collat_decs={self.collateral_token.decimals()}, loan_discount={self.controller.loan_discount()}"
+        )
+        event("stateful:create_loan:returning")
+        self.create_loan(borrower, collateral, debt, N)
+
+
+class BorrowMoreStateful(CreateLoanAgainStateful):
+    @precondition(lambda self: len(self.borrowers) > 0)
     @rule(data=data())
     def borrow_more_rule(self, data):
         note("[BORROW MORE]")
-        # Pick a random tracked user and ensure position is healthy
-        user = data.draw(sampled_from(self.users), label="borrow_more_user")
-        assume(self.controller.health(user, False) > 0)
+        borrower = data.draw(sampled_from(self.borrowers), label="borrow_more_borrower")
+        assume(self.controller.health(borrower, False) > 0)
 
-        # Fetch current state
-        collateral0, _x0, debt0, N = self.controller.user_state(user)
-
-        # Draw increments using the shared strategy
+        _collateral, _x, _debt, N = self.controller.user_state(borrower)
         d_collateral, d_debt = data.draw(
-            loan_increments_for_borrow_more(self.controller, user, N),
+            loan_increments_for_borrow_more(self.controller, borrower, N),
             label="borrow_more_increments",
         )
 
-        # Fund collateral and call borrow_more as the user
-        boa.deal(self.collateral_token, user, d_collateral)
-        with boa.env.prank(user):
-            # Approve is already set at creation, but re-approve is harmless
-            self.collateral_token.approve(self.controller.address, MAX_UINT256)
-            self.controller.borrow_more(d_collateral, d_debt)
+        self.borrow_more(borrower, d_collateral, d_debt)
+        event("stateful:borrow_more")
 
-    @precondition(lambda self: len(self.users) > 0)
+
+class AddCollateralStateful(BorrowMoreStateful):
+    @precondition(lambda self: len(self.borrowers) > 0)
+    @rule(data=data())
+    def add_collateral_rule(self, data):
+        note("[ADD COLLATERAL]")
+        borrower = data.draw(
+            sampled_from(self.borrowers), label="add_collateral_borrower"
+        )
+
+        collateral, _x, debt, N = self.controller.user_state(borrower)
+        # Total collateral stays within the create_loan cap (MAX_COLLATERAL_RATIO x
+        # min_collateral), which the band-depth floor (STATEFUL_DEPTH_PRICE_RATIO) covers
+        min_coll = self.controller.min_collateral(debt, N, borrower)
+        max_add = MAX_COLLATERAL_RATIO * min_coll - collateral
+        if max_add <= 0:
+            event("stateful:add_collateral:at_cap")
+            return
+
+        # If the oracle is inside the loan's bands, the redeposit needs at least
+        # min_collateral (conservative) for the loan to start below it
+        min_add = max(min_coll - collateral, 1)
+        if min_add > 1:
+            event("stateful:add_collateral:oracle_inside_bands")
+
+        # Adding exactly up to the cap is explicit, since integers() rarely hits the max
+        d_collateral = data.draw(
+            one_of(just(max_add), integers(min_value=min_add, max_value=max_add)),
+            label="add_collateral_amount",
+        )
+
+        note(
+            f"add collateral: borrower={borrower}, collateral={collateral}, "
+            f"min_collateral={min_coll}, debt={debt}, N={N}, d_collateral={d_collateral}"
+        )
+        self.add_collateral(borrower, d_collateral)
+        event("stateful:add_collateral")
+
+
+class ControllerStateful(AddCollateralStateful):
+    @precondition(lambda self: len(self.borrowers) > 0)
     @rule(data=data())
     def remove_collateral_rule(self, data):
         note("[REMOVE COLLATERAL]")
+        borrower = data.draw(
+            sampled_from(self.borrowers), label="remove_collateral_borrower"
+        )
 
-        # Pick a random tracked user and ensure position is healthy
-        user = data.draw(sampled_from(self.users), label="remove_collateral_user")
-
-        # Read current state
-        collateral, _x, debt, N = self.controller.user_state(user)
-
-        # Compute the maximum removable collateral using min_collateral
-        min_coll = self.controller.min_collateral(debt, N, user)
-        assert collateral >= min_coll
+        collateral, _x, debt, N = self.controller.user_state(borrower)
+        min_coll = self.controller.min_collateral(debt, N, borrower)
+        if collateral <= min_coll:
+            event("stateful:remove_collateral:none")
+            return
         removable = collateral - min_coll
 
-        if removable == 0:
-            event(f"user {user} has no removable collateral")
-            return
-
-        # Draw a safe removal amount, avoid edge rounding by not always taking full
-        min_remove = max(1, removable // 64)
+        # Removing exactly down to min_collateral is explicit, since integers() rarely hits the max
         d_collateral = data.draw(
-            integers(min_value=min_remove, max_value=removable),
+            one_of(just(removable), integers(min_value=1, max_value=removable)),
             label="remove_collateral_amount",
         )
 
-        # Call as user
-        with boa.env.prank(user):
-            self.controller.remove_collateral(d_collateral)
+        note(
+            f"remove collateral: borrower={borrower}, collateral={collateral}, "
+            f"min_collateral={min_coll}, debt={debt}, N={N}, d_collateral={d_collateral}"
+        )
+        self.remove_collateral(borrower, d_collateral)
+        event("stateful:remove_collateral")
 
-    @invariant()
-    def open_users_invariant(self):
-        # On-chain enumeration of open loans
-        n = self.controller.n_loans()
-        onchain_users = [self.controller.loans(i) for i in range(n)]
-        # Ensure tracking matches on-chain state
-        assert set(onchain_users) == set(self.users)
-        assert len(onchain_users) == len(self.users)
-        for u in self.users:
-            assert self.controller.loan_exists(u)
+    @precondition(lambda self: len(self.borrowers) > 0)
+    @rule(data=data())
+    def self_liquidation_rule(self, data):
+        # The borrower is approved for its own loan: no health check, and
+        # health_limit = 0 (f_remove = frac), so healthy loans can be liquidated too
+        note("[SELF LIQUIDATION]")
+        borrower = data.draw(sampled_from(self.borrowers), label="self_liquidation_borrower")
+        healthy = self.controller.health(borrower, True) >= 0
 
-    @precondition(lambda self: len(self.users) > 0)
-    @invariant()
-    def liquidate(self):
-        positions = self.controller.users_to_liquidate(0, len(self.users))
-        if len(positions) == 0:
-            return
+        # Full liquidation is more likely; the roll shrinks towards it
+        full = data.draw(integers(min_value=0, max_value=3), label="self_liquidation_roll") < 3
+        frac = WAD if full else data.draw(partial_frac, label="self_liquidation_frac")
+        note(f"self-liquidating {borrower}: healthy={healthy}, frac={frac}")
 
-        note("[HARD LIQUIDATE]")
-        for pos in positions:
-            note(
-                f"liquidating user {pos.user} with health {self.controller.health(pos.user, True)}"
-            )
-            required = self.controller.tokens_to_liquidate(pos.user, WAD)
-            if required > 0:
-                boa.deal(self.borrowed_token, boa.env.eoa, required)
-            self.controller.liquidate(pos.user, 0, WAD)
+        required = int(self.controller.tokens_to_liquidate(borrower, frac, sender=borrower))
+        if required > 0:
+            boa.deal(self.borrowed_token, borrower, required)
+        with boa.env.prank(borrower):
+            self.borrowed_token.approve(self.controller.address, MAX_UINT256)
+            closes = self.liquidate_borrower(borrower, frac)
 
-        assert len(self.controller.users_to_liquidate(0, len(self.users))) == 0
-
-        n = self.controller.n_loans()
-        self.users = [self.controller.loans(i) for i in range(n)]
+        assert closes == (not self.controller.loan_exists(borrower))
+        event(f"stateful:liquidate:self:{'full' if full else 'partial'}")
+        event(f"stateful:liquidate:self:{'healthy' if healthy else 'unhealthy'}")
 
 
+TestCreateLoan = CreateLoanStateful.TestCase
+TestCreateRepay = CreateRepayStateful.TestCase
+TestCreateLoanAgain = CreateLoanAgainStateful.TestCase
+TestBorrowMore = BorrowMoreStateful.TestCase
+TestAddCollateral = AddCollateralStateful.TestCase
 TestControllerStateful = ControllerStateful.TestCase
