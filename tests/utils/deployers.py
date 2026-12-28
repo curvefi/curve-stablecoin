@@ -102,6 +102,10 @@ PARTIAL_REPAY_ZAP_LENDING_DEPLOYER = boa.load_partial(
     ZAPS_CONTRACT_PATH / "PartialRepayZapLending.vy",
     compiler_args=compiler_args_default,
 )
+SHRINK_ZAP_DEPLOYER = boa.load_partial(
+    ZAPS_CONTRACT_PATH / "ShrinkZap.vy",
+    compiler_args=compiler_args_default,
+)
 
 # Monetary policies - all have no pragma
 CONSTANT_MONETARY_POLICY_DEPLOYER = boa.load_partial(
@@ -279,6 +283,10 @@ PADDED_ROUTER_DEPLOYER = boa.load_partial(
 )
 ZAP_BATCHER_DEPLOYER = boa.load_partial(
     TESTING_CONTRACT_PATH / "zaps" / "ZapBatcher.vy",
+    compiler_args=compiler_args_default,
+)
+SHRINK_ZAP_MARKET_DEPLOYER = boa.load_partial(
+    TESTING_CONTRACT_PATH / "zaps" / "ShrinkZapMarket.vy",
     compiler_args=compiler_args_default,
 )
 
