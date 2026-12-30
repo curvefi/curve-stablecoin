@@ -249,6 +249,14 @@ LEVERAGE_ZAP_MINT_DEPLOYER = boa.load_partial(
     ZAPS_CONTRACT_PATH / "LeverageZapMint.vy",
     compiler_args=compiler_args_codesize,
 )
+MIGRATION_ZAP_LEND_DEPLOYER = boa.load_partial(
+    ZAPS_CONTRACT_PATH / "MigrationZapLend.vy",
+    compiler_args=compiler_args_default,
+)
+LEGACY_LEND_FACTORY_MOCK_DEPLOYER = boa.load_partial(
+    TESTING_CONTRACT_PATH / "zaps" / "LegacyLendFactoryMock.vy",
+    compiler_args=compiler_args_default,
+)
 TRANSIENT_LEVERAGE_ZAP_LENDING_DEPLOYER = boa.load_partial(
     ZAPS_CONTRACT_PATH / "transient_leverage_zap" / "TransientLeverageZapLend.vy",
     compiler_args=compiler_args_codesize,
