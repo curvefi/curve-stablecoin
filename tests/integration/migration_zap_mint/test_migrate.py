@@ -19,6 +19,30 @@ def test_refinance(
     assert token.allowance(zap, destination) == stablecoin.allowance(zap, source) == 0
 
 
+@pytest.mark.parametrize("bands", [4, 50])
+def test_health_boundary(zap, borrower, destination, bands):
+    with boa.env.anchor():
+        zap.migrate(0, 1, bands, DEBT, 0, sender=borrower)
+        health = destination.health(borrower, True)
+
+    with boa.reverts("Low health"):
+        zap.migrate(0, 1, bands, DEBT, health + 1, sender=borrower)
+    zap.migrate(0, 1, bands, DEBT, health, sender=borrower)
+    assert destination.health(borrower, True) == health
+
+
+def test_min_health_bounds_oracle_price(
+    zap, borrower, destination, price_oracle, admin
+):
+    with boa.env.anchor():
+        zap.migrate(0, 1, 10, DEBT, 0, sender=borrower)
+        health = destination.health(borrower, True)
+
+    price_oracle.set_price(price_oracle.price() * 9 // 10, sender=admin)
+    with boa.reverts("Low health"):
+        zap.migrate(0, 1, 10, DEBT, health, sender=borrower)
+
+
 @pytest.mark.parametrize(
     "failure", ["health", "debt", "token", "controller", "existing"]
 )

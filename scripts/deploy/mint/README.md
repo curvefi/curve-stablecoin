@@ -62,11 +62,12 @@ The borrower needs a V1 loan with no crvUSD in its bands and no loan on the
 destination. Both markets must use the same collateral. V2 must have enough
 liquidity and accept the full debt at the requested band count.
 
-1. Approve the zap on the collateral ERC20 for the expected returned amount.
+1. Approve the zap on the collateral ERC20 for more than the expected returned amount:
+   anyone can add collateral to a V1 loan, and the zap pulls all that V1 returns.
 2. Call `V2.approve(zap, true)` from the borrower. This grants broad controller permissions.
 3. Call `zap.migrate(v1Id, v2Id, bands, maxDebt, minHealth)` from that borrower.
    Use global factory indices, a debt cap in wei including accrued interest, and
-   the minimum acceptable V2 health with full=false scaled by 1e18.
+   the minimum acceptable V2 health with full=true scaled by 1e18.
 4. Revoke the controller approval and any unspent ERC20 allowance, including after a failed migration.
 
 V2 sends the principal to the zap. The callback repays V1, measures the collateral

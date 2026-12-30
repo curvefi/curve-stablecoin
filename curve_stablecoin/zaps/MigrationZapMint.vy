@@ -60,7 +60,7 @@ def migrate(
     @param _to_id Global factory index of the V2 market
     @param _bands Number of bands in the new loan
     @param _max_debt Maximum debt including accrued interest, in crvUSD wei
-    @param _min_health Minimum resulting health(false), scaled by 1e18
+    @param _min_health Minimum resulting health(true), scaled by 1e18
     """
     assert _from_id < FIRST_V2 and _to_id >= FIRST_V2, "Wrong direction"
     source: address = staticcall FACTORY.controllers(_from_id)
@@ -76,7 +76,7 @@ def migrate(
     self.expected_callback = keccak256(abi_encode(destination.address, msg.sender, debt, data))
     extcall destination.create_loan(0, debt, _bands, msg.sender, self, data)
     assert self.expected_callback == empty(bytes32), "Missing callback"
-    assert staticcall destination.health(msg.sender, False) >= convert(
+    assert staticcall destination.health(msg.sender, True) >= convert(
         _min_health, int256
     ), "Low health"
 
@@ -112,7 +112,7 @@ def callback_deposit(
 
     released: uint256 = staticcall token.balanceOf(_user) - before
     assert released > 0, "No collateral"
-    assert extcall token.transferFrom(_user, self, released)
-    assert extcall token.approve(msg.sender, released)
+    assert extcall token.transferFrom(_user, self, released, default_return_value=True)
+    assert extcall token.approve(msg.sender, released, default_return_value=True)
     log Migrate(user=_user, source=source, destination=msg.sender, collateral=released, debt=_debt)
     return [0, released]
