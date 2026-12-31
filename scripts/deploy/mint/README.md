@@ -58,22 +58,31 @@ Check the controller IDs from AddMarket after execution.
 The zap snapshots the next global controller index at deployment. Keep the factory
 registry unchanged until activation. Older IDs must be V1 and subsequent IDs must
 use the V2 callback ABI. Only use standard, non-rebasing, exact-transfer collateral.
-The borrower needs a V1 loan with no crvUSD in its bands and no loan on the
-destination. Both markets must use the same collateral. V2 must have enough
-liquidity and accept the full debt at the requested band count.
+The borrower needs a V1 loan and no loan on the destination. Both markets must use
+the same collateral. V2 must have enough liquidity and accept the debt at the
+requested band count.
 
-1. Approve the zap on the collateral ERC20 for more than the expected returned amount:
-   anyone can add collateral to a V1 loan, and the zap pulls all that V1 returns.
-2. Call `V2.approve(zap, true)` from the borrower. This grants broad controller permissions.
-3. Call `zap.migrate(v1Id, v2Id, bands, maxDebt, minHealth)` from that borrower.
-   Use global factory indices, a debt cap in wei including accrued interest, and
-   the minimum acceptable V2 health with full=true scaled by 1e18.
-4. Revoke the controller approval and any unspent ERC20 allowance, including after a failed migration.
+The zap is the deposit callback of the V2 loan. The borrower approves nothing to it.
 
-V2 sends the principal to the zap. The callback repays V1, measures the collateral
-returned to the borrower and supplies exactly that increase to V2. WETH stays
-wrapped. A failed callback or health check reverts the whole migration. Earlier
-approval transactions remain in effect.
+1. Read `V1.user_state(borrower)`: the collateral and the debt.
+2. Let V2 take the collateral. Sign an EIP-2612 permit of the collateral token for the
+   V2 controller (wstETH, sfrxETH, tBTC, weETH, cbBTC, LBTC), or call
+   `collateral.approve(V2, collateral)` (WBTC and WETH have no permit).
+3. Call `V2.create_loan(collateral, debt, bands, borrower, zap, data)` from the borrower.
+   `debt` is the V1 debt plus a small margin for the interest that accrues until
+   execution. `data` is `abi.encode(v1Id, v2Id, minPrice, (deadline, v, r, s))` with
+   global factory indices, the minimum acceptable `price_oracle()` of the V2 AMM and the
+   permit, or a zero deadline without one.
+
+V2 sends `debt` to the zap. The callback submits the permit, repays the whole V1 debt
+and sends the unused margin to the borrower. V1 returns the collateral to the borrower
+and V2 then takes `collateral` from the wallet of its caller, so collateral that someone
+else added to the V1 loan stays in the wallet. WETH stays wrapped. A failed callback
+reverts the whole migration.
+
+V1 repays a loan that holds crvUSD in its bands only for its owner. V1 markets 6 to 8
+have approvals: there `V1.approve(zap, true)` lets the zap repay such a loan, and the
+crvUSD from the bands goes to the borrower. In markets 0 to 5 the owner repays V1 directly.
 
 ## Tests
 

@@ -257,6 +257,14 @@ LEGACY_LEND_FACTORY_MOCK_DEPLOYER = boa.load_partial(
     TESTING_CONTRACT_PATH / "zaps" / "LegacyLendFactoryMock.vy",
     compiler_args=compiler_args_default,
 )
+GAUGE_MOCK_DEPLOYER = boa.load_partial(
+    TESTING_CONTRACT_PATH / "zaps" / "GaugeMock.vy",
+    compiler_args=compiler_args_default,
+)
+GAUGE_FACTORY_MOCK_DEPLOYER = boa.load_partial(
+    TESTING_CONTRACT_PATH / "zaps" / "GaugeFactoryMock.vy",
+    compiler_args=compiler_args_default,
+)
 TRANSIENT_LEVERAGE_ZAP_LENDING_DEPLOYER = boa.load_partial(
     ZAPS_CONTRACT_PATH / "transient_leverage_zap" / "TransientLeverageZapLend.vy",
     compiler_args=compiler_args_codesize,

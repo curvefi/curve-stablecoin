@@ -1,115 +1,235 @@
 import boa
 import pytest
 
+from tests.integration.migration_zap_mint.conftest import DEBT
+from tests.utils import filter_logs
 from tests.utils.deployers import ERC20_MOCK_DEPLOYER
+from tests.utils.migration import encode_migration, sign_permit
 
-DEBT = 100 * 10**18
+COLLATERAL = 10**18
 
 
-def test_refinance(
-    zap, borrower, source, destination, token, stablecoin, mint_factory, admin
+@pytest.fixture(scope="module")
+def amm(destination):
+    return boa.load_vyi("curve_stablecoin/interfaces/IAMM.vyi").at(destination.amm())
+
+
+def test_refinance_with_permit(
+    zap, account, borrower, source, destination, token, stablecoin
 ):
-    mint_factory.set_debt_ceiling(source, 0, sender=admin)
     balances = [t.balanceOf(borrower) for t in (token, stablecoin)]
-    zap.migrate(0, 1, 12, DEBT, 0, sender=borrower)
+    permit = sign_permit(token, account.key, destination.address, COLLATERAL)
+    data = encode_migration(0, 1, permit=permit)
+    destination.create_loan(COLLATERAL, DEBT, 12, borrower, zap, data, sender=borrower)
+    (event,) = filter_logs(zap, "Migrate", destination._computation)
+    assert (event.user, event.source, event.destination) == (
+        borrower,
+        source.address,
+        destination.address,
+    )
+    assert (event.collateral, event.debt) == (COLLATERAL, DEBT)
     assert source.debt(borrower) == 0
-    assert destination.user_state(borrower) == [10**18, 0, DEBT, 12]
+    assert destination.user_state(borrower) == [COLLATERAL, 0, DEBT, 12]
     assert [t.balanceOf(borrower) for t in (token, stablecoin)] == balances
     assert token.balanceOf(zap) == stablecoin.balanceOf(zap) == 0
-    assert token.allowance(zap, destination) == stablecoin.allowance(zap, source) == 0
+    assert token.allowance(borrower, destination) == token.allowance(borrower, zap) == 0
+    assert stablecoin.allowance(zap, source) == 0
+    assert not destination.approval(borrower, zap)
 
 
-@pytest.mark.parametrize("bands", [4, 50])
-def test_health_boundary(zap, borrower, destination, bands):
-    with boa.env.anchor():
-        zap.migrate(0, 1, bands, DEBT, 0, sender=borrower)
-        health = destination.health(borrower, True)
-
-    with boa.reverts("Low health"):
-        zap.migrate(0, 1, bands, DEBT, health + 1, sender=borrower)
-    zap.migrate(0, 1, bands, DEBT, health, sender=borrower)
-    assert destination.health(borrower, True) == health
+def test_refinance_with_approval(zap, borrower, source, destination, token):
+    token.approve(destination, COLLATERAL, sender=borrower)
+    data = encode_migration(0, 1)
+    destination.create_loan(COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower)
+    assert source.debt(borrower) == 0
+    assert destination.user_state(borrower) == [COLLATERAL, 0, DEBT, 10]
 
 
-def test_min_health_bounds_oracle_price(
-    zap, borrower, destination, price_oracle, admin
-):
-    with boa.env.anchor():
-        zap.migrate(0, 1, 10, DEBT, 0, sender=borrower)
-        health = destination.health(borrower, True)
-
-    price_oracle.set_price(price_oracle.price() * 9 // 10, sender=admin)
-    with boa.reverts("Low health"):
-        zap.migrate(0, 1, 10, DEBT, health, sender=borrower)
-
-
-@pytest.mark.parametrize(
-    "failure", ["health", "debt", "token", "controller", "existing"]
-)
-def test_atomic_revert(failure, zap, borrower, source, destination, token, stablecoin):
-    if failure == "token":
-        token.approve(zap, 0, sender=borrower)
-    if failure == "controller":
-        destination.approve(zap, False, sender=borrower)
-    if failure == "existing":
-        token.approve(destination, 10**18, sender=borrower)
-        destination.create_loan(10**18, DEBT, 10, sender=borrower)
-    max_debt = DEBT - 1 if failure == "debt" else DEBT
-    min_health = 10**30 if failure == "health" else 0
-    before = (
-        source.user_state(borrower),
-        destination.debt(borrower),
-        token.balanceOf(borrower),
-    )
-    with boa.reverts():
-        zap.migrate(0, 1, 10, max_debt, min_health, sender=borrower)
-    assert before == (
-        source.user_state(borrower),
-        destination.debt(borrower),
-        token.balanceOf(borrower),
-    )
+def test_into_existing_v2_loan(zap, borrower, source, destination, token, stablecoin):
+    """V2 borrow_more sends the same callback, so the V1 loan joins a V2 loan."""
+    token.approve(destination, 2 * COLLATERAL, sender=borrower)
+    destination.create_loan(COLLATERAL, DEBT, 10, sender=borrower)
+    balance = stablecoin.balanceOf(borrower)
+    data = encode_migration(0, 1)
+    destination.borrow_more(COLLATERAL, DEBT, borrower, zap, data, sender=borrower)
+    assert source.debt(borrower) == 0
+    assert destination.user_state(borrower) == [2 * COLLATERAL, 0, 2 * DEBT, 10]
+    assert stablecoin.balanceOf(borrower) == balance
     assert token.balanceOf(zap) == stablecoin.balanceOf(zap) == 0
 
 
-def test_wrong_markets(zap, borrower, add_market):
-    add_market(ERC20_MOCK_DEPLOYER.deploy(18))
-    with boa.reverts("Wrong collateral"):
-        zap.migrate(0, 2, 10, DEBT, 0, sender=borrower)
-    with boa.reverts("Wrong direction"):
-        zap.migrate(1, 0, 10, DEBT, 0, sender=borrower)
+def test_permit_submitted_by_someone_else(zap, account, borrower, destination, token):
+    permit = sign_permit(token, account.key, destination.address, COLLATERAL)
+    token.permit(borrower, destination, COLLATERAL, *permit)
+    data = encode_migration(0, 1, permit=permit)
+    destination.create_loan(COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower)
+    assert destination.user_state(borrower)[0] == COLLATERAL
 
 
-def test_unsolicited_callback(zap, borrower, destination):
-    with boa.reverts("Unexpected callback"):
-        zap.callback_deposit(borrower, 0, 0, DEBT, b"", sender=destination.address)
+def test_permit_for_another_amount(zap, account, borrower, destination, token):
+    permit = sign_permit(token, account.key, destination.address, COLLATERAL - 1)
+    data = encode_migration(0, 1, permit=permit)
+    with boa.reverts("Permit failed"):
+        destination.create_loan(
+            COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower
+        )
 
 
-def test_in_liquidation(zap, source, destination, stablecoin, token):
-    borrower = boa.env.generate_address("borrower")
-    amount = 10**18
-    debt = source.max_borrowable(amount, 10)
-    amm = boa.load_vyi("curve_stablecoin/interfaces/IAMM.vyi").at(source.amm())
-    with boa.env.prank(borrower):
-        boa.deal(token, borrower, amount)
-        token.approve(source, amount)
-        source.create_loan(amount, debt, 10)
-        stablecoin.approve(amm.address, debt)
-        amm.exchange(0, 1, debt // 2, 0, borrower)
-        assert source.user_state(borrower)[1] > 0
-        with boa.reverts("In liquidation"):
-            zap.migrate(0, 1, 10, debt, 0)
-
-
-def test_accrued_interest(
-    zap, borrower, source, destination, mint_monetary_policy, admin
+def test_interest_margin_returns_to_borrower(
+    zap, borrower, source, destination, token, stablecoin, mint_monetary_policy, admin
 ):
     mint_monetary_policy.set_rate(10**9, sender=admin)
     source.save_rate()
     boa.env.time_travel(86400)
     accrued = source.debt(borrower)
     assert accrued > DEBT
+    token.approve(destination, COLLATERAL, sender=borrower)
+    data = encode_migration(0, 1)
     with boa.reverts("Invalid debt"):
-        zap.migrate(0, 1, 10, DEBT, 0, sender=borrower)
-    zap.migrate(0, 1, 10, accrued, 0, sender=borrower)
-    assert destination.debt(borrower) == accrued
+        destination.create_loan(
+            COLLATERAL, accrued - 1, 10, borrower, zap, data, sender=borrower
+        )
+
+    margin = accrued // 1000
+    balance = stablecoin.balanceOf(borrower)
+    destination.create_loan(
+        COLLATERAL, accrued + margin, 10, borrower, zap, data, sender=borrower
+    )
     assert source.debt(borrower) == 0
+    assert destination.debt(borrower) == accrued + margin
+    assert stablecoin.balanceOf(borrower) == balance + margin
+    assert stablecoin.balanceOf(zap) == 0
+
+
+def test_min_price(zap, borrower, destination, token, amm, price_oracle, admin):
+    token.approve(destination, COLLATERAL, sender=borrower)
+    price = amm.price_oracle()
+    with boa.reverts("Low price"):
+        destination.create_loan(
+            COLLATERAL,
+            DEBT,
+            10,
+            borrower,
+            zap,
+            encode_migration(0, 1, min_price=price + 1),
+            sender=borrower,
+        )
+    data = encode_migration(0, 1, min_price=price)
+    with boa.env.anchor():
+        destination.create_loan(
+            COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower
+        )
+
+    price_oracle.set_price(price_oracle.price() * 9 // 10, sender=admin)
+    assert amm.price_oracle() < price
+    with boa.reverts("Low price"):
+        destination.create_loan(
+            COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower
+        )
+
+
+def test_extra_v1_collateral_stays_in_wallet(zap, borrower, source, destination, token):
+    token.approve(source, 1, sender=borrower)
+    source.add_collateral(1, sender=borrower)
+    balance = token.balanceOf(borrower)
+    token.approve(destination, COLLATERAL, sender=borrower)
+    data = encode_migration(0, 1)
+    destination.create_loan(COLLATERAL, DEBT, 10, borrower, zap, data, sender=borrower)
+    assert destination.user_state(borrower)[0] == COLLATERAL
+    assert token.balanceOf(borrower) == balance + 1
+    assert token.balanceOf(zap) == 0
+
+
+@pytest.mark.parametrize("failure", ["allowance", "collateral", "existing", "no_loan"])
+def test_atomic_revert(failure, zap, borrower, source, destination, token, stablecoin):
+    user = borrower
+    collateral = COLLATERAL
+    if failure != "allowance":
+        token.approve(destination, 3 * COLLATERAL, sender=borrower)
+    if failure == "collateral":
+        # V1 returns less than V2 takes and the wallet cannot cover the difference.
+        token.transfer(boa.env.generate_address(), 2 * COLLATERAL, sender=borrower)
+        collateral += 1
+    if failure == "existing":
+        destination.create_loan(COLLATERAL, DEBT, 10, sender=borrower)
+    if failure == "no_loan":
+        user = boa.env.generate_address("without_v1_loan")
+        boa.deal(token, user, COLLATERAL)
+        token.approve(destination, COLLATERAL, sender=user)
+    before = (
+        source.user_state(borrower),
+        destination.debt(user),
+        token.balanceOf(user),
+        stablecoin.balanceOf(user),
+    )
+    with boa.reverts():
+        destination.create_loan(
+            collateral, DEBT, 10, user, zap, encode_migration(0, 1), sender=user
+        )
+    assert before == (
+        source.user_state(borrower),
+        destination.debt(user),
+        token.balanceOf(user),
+        stablecoin.balanceOf(user),
+    )
+    assert token.balanceOf(zap) == stablecoin.balanceOf(zap) == 0
+
+
+def test_wrong_markets(zap, borrower, source, destination, add_market, token):
+    other_collateral = ERC20_MOCK_DEPLOYER.deploy(18)
+    other = add_market(other_collateral)
+    boa.deal(other_collateral, borrower, COLLATERAL)
+    other_collateral.approve(other, COLLATERAL, sender=borrower)
+    with boa.reverts("Wrong collateral"):
+        other.create_loan(
+            COLLATERAL, DEBT, 10, borrower, zap, encode_migration(0, 2), sender=borrower
+        )
+
+    token.approve(destination, COLLATERAL, sender=borrower)
+    for from_id, to_id, reason in (
+        (1, 1, "Wrong direction"),
+        (0, 0, "Wrong direction"),
+        (0, 2, "Wrong controller"),
+    ):
+        with boa.reverts(reason):
+            destination.create_loan(
+                COLLATERAL,
+                DEBT,
+                10,
+                borrower,
+                zap,
+                encode_migration(from_id, to_id),
+                sender=borrower,
+            )
+
+
+def test_direct_call(zap, borrower, source, destination):
+    data = encode_migration(0, 1)
+    with boa.reverts("Wrong controller"):
+        zap.callback_deposit(borrower, 0, COLLATERAL, DEBT, data, sender=borrower)
+    # The zap holds nothing, so a call outside create_loan cannot repay.
+    with boa.reverts():
+        zap.callback_deposit(
+            borrower, 0, COLLATERAL, DEBT, data, sender=destination.address
+        )
+    assert source.debt(borrower) == DEBT
+
+
+def test_loan_for_another_user(zap, borrower, source, destination, token):
+    """An approved operator supplies the collateral; the V1 collateral returns to the borrower."""
+    operator = boa.env.generate_address("operator")
+    boa.deal(token, operator, COLLATERAL)
+    token.approve(destination, COLLATERAL, sender=operator)
+    data = encode_migration(0, 1)
+    with boa.reverts():
+        destination.create_loan(
+            COLLATERAL, DEBT, 10, borrower, zap, data, sender=operator
+        )
+
+    destination.approve(operator, True, sender=borrower)
+    balance = token.balanceOf(borrower)
+    destination.create_loan(COLLATERAL, DEBT, 10, borrower, zap, data, sender=operator)
+    assert source.debt(borrower) == 0
+    assert destination.user_state(borrower)[:3] == [COLLATERAL, 0, DEBT]
+    assert token.balanceOf(borrower) == balance + COLLATERAL
+    assert token.balanceOf(operator) == 0
