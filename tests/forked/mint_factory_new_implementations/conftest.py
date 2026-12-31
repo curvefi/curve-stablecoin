@@ -1,12 +1,16 @@
 import boa
 import pytest
-from tests.forked.settings import WEB3_PROVIDER_URL, EXPLORER_TOKEN
+
+from scripts.deploy.mint.blueprints import ROOT, mint_deployer
+from scripts.deploy.mint.deploy import FACTORY
+from tests.forked.settings import WEB3_PROVIDER_URL
 from tests.utils.deployers import (
-    ERC20_MOCK_DEPLOYER,
-    CONTROLLER_VIEW_DEPLOYER,
     AMM_DEPLOYER,
-    DUMMY_PRICE_ORACLE_DEPLOYER,
+    CONFIGURATOR_DEPLOYER,
     CONSTANT_MONETARY_POLICY_DEPLOYER,
+    CONTROLLER_VIEW_DEPLOYER,
+    DUMMY_PRICE_ORACLE_DEPLOYER,
+    ERC20_MOCK_DEPLOYER,
 )
 
 
@@ -15,21 +19,13 @@ def boa_fork():
     assert WEB3_PROVIDER_URL is not None, (
         "Provider url is not set, add WEB3_PROVIDER_URL param to env"
     )
-    boa.fork(WEB3_PROVIDER_URL, allow_dirty=True)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def api_key():
-    with boa.set_etherscan(api_key=EXPLORER_TOKEN):
+    with boa.fork(WEB3_PROVIDER_URL, allow_dirty=True):
         yield
 
 
 @pytest.fixture(scope="module")
 def mint_factory():
-    return boa.from_etherscan(
-        "0xC9332fdCB1C491Dcc683bAe86Fe3cb70360738BC",
-        name="MintFactory",
-    )
+    return boa.load_vyi(ROOT / "interfaces/IControllerFactory.vyi").at(FACTORY)
 
 
 @pytest.fixture(scope="module")
@@ -38,19 +34,14 @@ def admin(mint_factory):
 
 
 @pytest.fixture(scope="module")
-def controller_blueprint():
-    controller_view_blueprint = CONTROLLER_VIEW_DEPLOYER.deploy_as_blueprint()
+def configurator(admin):
+    return CONFIGURATOR_DEPLOYER.deploy(admin)
 
-    with open("curve_stablecoin/MintController.vy", "r") as f:
-        mint_controller_code = f.read()
-    mint_controller_code = mint_controller_code.replace(
-        "empty(address),  # to replace at deployment with view blueprint",
-        f"{controller_view_blueprint.address},",
-        1,
-    )
-    assert f"{controller_view_blueprint.address}," in mint_controller_code
 
-    return boa.loads_partial(mint_controller_code).deploy_as_blueprint()
+@pytest.fixture(scope="module")
+def controller_blueprint(configurator):
+    view = CONTROLLER_VIEW_DEPLOYER.deploy_as_blueprint()
+    return mint_deployer(view.address, configurator.address).deploy_as_blueprint()
 
 
 @pytest.fixture(scope="module")
@@ -65,7 +56,7 @@ def collateral_token():
 
 @pytest.fixture(scope="module")
 def crvusd(mint_factory):
-    return ERC20_MOCK_DEPLOYER.at(mint_factory.stablecoin())
+    return boa.load_partial(ROOT / "Stablecoin.vy").at(mint_factory.stablecoin())
 
 
 @pytest.fixture(scope="module")

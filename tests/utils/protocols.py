@@ -11,6 +11,7 @@ from boa.contracts.vyper.vyper_contract import (
 )
 from typing import Dict, Any
 
+from scripts.deploy.mint.blueprints import mint_deployer
 from tests.utils.constants import MAX_UINT256
 
 
@@ -35,8 +36,6 @@ from tests.utils.deployers import (
     SEMILOG_MONETARY_POLICY_DEPLOYER,
     WETH_DEPLOYER,
     ERC20_MOCK_DEPLOYER,
-    # Compiler flags
-    compiler_args_codesize,
 )
 
 
@@ -73,44 +72,22 @@ class Llamalend:
         self.fee_receiver = boa.env.generate_address("fee_receiver")
         self.configurator = CONFIGURATOR_DEPLOYER.deploy(self.admin)
 
-        controller_view_blueprint = CONTROLLER_VIEW_DEPLOYER.deploy_as_blueprint()
-
-        with open("curve_stablecoin/MintController.vy", "r") as f:
-            mint_controller_code = f.read()
-        mint_controller_code = mint_controller_code.replace(
-            "empty(address),  # to replace at deployment with view blueprint",
-            f"{controller_view_blueprint.address},",
-            1,
-        )
-        mint_controller_code = mint_controller_code.replace(
-            "core.IConfigurator(empty(address)),  # to replace at deployment with configurator",
-            f"core.IConfigurator({self.configurator.address}),",
-            1,
-        )
-        assert f"{controller_view_blueprint.address}," in mint_controller_code
-        assert (
-            f"core.IConfigurator({self.configurator.address})," in mint_controller_code
-        )
-
-        # This is a bit of a special case that breaks our current conventions around
-        # deployers. The only reason why this was done is because since we can't change
-        # the constructor arguments of the MintController contract, we have to
-        # manually patch the code to insert the correct address of the controller view
-        # which is only known at runtime.
-        self._mint_controller_deployer = boa.loads_partial(
-            mint_controller_code, compiler_args=compiler_args_codesize
-        )
-
         # Deploy all blueprints
         self.blueprints = Blueprints(
             amm=AMM_DEPLOYER,
-            mint_controller=self._mint_controller_deployer,
             mint_controller_view=CONTROLLER_VIEW_DEPLOYER,
             lend_controller=LEND_CONTROLLER_DEPLOYER,
             lend_controller_view=LEND_CONTROLLER_VIEW_DEPLOYER,
             price_oracle=CURVE_POOL_ORACLE_DEPLOYER,
             mpolicy=CONSTANT_MONETARY_POLICY_LENDING_DEPLOYER,
             vault=VAULT_DEPLOYER,
+        )
+
+        self._mint_controller_deployer = mint_deployer(
+            self.blueprints.mint_controller_view.address, self.configurator.address
+        )
+        self.blueprints.mint_controller = (
+            self._mint_controller_deployer.deploy_as_blueprint()
         )
 
         # Deploy core infrastructure

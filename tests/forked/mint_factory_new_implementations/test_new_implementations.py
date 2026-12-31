@@ -1,7 +1,7 @@
 import boa
 from pytest import approx
-from tests.utils.deployers import MINT_CONTROLLER_DEPLOYER
 
+from tests.utils.deployers import MINT_CONTROLLER_DEPLOYER
 
 LOAN_DISCOUNT = 10 * 10**16
 LIQUIDATION_DISCOUNT = 7 * 10**16
@@ -11,6 +11,7 @@ DEBT_CEILING = 1000 * 10**18
 def test_new_implementations(
     mint_factory,
     controller_blueprint,
+    configurator,
     amm_blueprint,
     admin,
     collateral_token,
@@ -44,6 +45,8 @@ def test_new_implementations(
     )
     controller = MINT_CONTROLLER_DEPLOYER.at(controller)
 
+    assert controller.configurator() == configurator.address
+    configurator.set_amm_fee(controller, 2 * 10**6, sender=admin)
     assert crvusd.balanceOf(controller) == DEBT_CEILING
     assert mint_factory.debt_ceiling_residual(controller) == DEBT_CEILING
 
